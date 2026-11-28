@@ -2,7 +2,7 @@
 
 **Status**: open
 **Area**: `crates/tantra-market-finance` (`india::costs::fee_schedule`)
-**Plan**: follow-up to [`0007`](../plans/0007-canonical-fee-margin-and-options-payoff-services.md) (gap [`0017`](0017-single-source-fee-and-options-breakeven-calculator.md))
+**Plan**: follow-up to plan `0007` / gap `0017` (both closed, `b35712d`; see [closed index](README.md))
 
 ## What's stubbed
 
