@@ -8,10 +8,11 @@ description = "Derivatives pricing: PricingModel trait and a Black-Scholes Greek
 [dependencies]
 tantra-core = { workspace = true }
 tantra-market-finance = { workspace = true }
-rust_decimal = { workspace = true }
+rust_decimal = { workspace = true, features = ["maths"] }
 rust_decimal_macros = { workspace = true }
 chrono = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
+proptest = "1.4"

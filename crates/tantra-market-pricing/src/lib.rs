@@ -14,6 +14,9 @@
 //! calibration, vol surfaces, swaps — is explicitly out of scope for this
 //! crate's first slice.
 //!
+//! A multi-leg option structure evaluator (payoff, break-evens, net Greeks,
+//! fees; plan 0007 Phase B) lives in [`structure`].
+//!
 //! # Zero-floats policy note (documented exception)
 //!
 //! Black-Scholes closed-form evaluation (and the implied-volatility root
@@ -46,6 +49,13 @@ use rust_decimal::prelude::ToPrimitive;
 use tantra_core::{OptionType, Price};
 use tantra_market_finance::FnoContract;
 use thiserror::Error;
+
+pub mod structure;
+
+pub use structure::{
+    FlatVol, LegInstrument, NetGreeks, OptionStructureReport, PayoffGrid, StructureError,
+    StructureLeg, StructureMarket, StructureRiskProfile, VolLookup, evaluate_option_structure,
+};
 
 /// Pricing errors.
 #[derive(Debug, Error, PartialEq, Eq)]
