@@ -44,6 +44,10 @@ pub use export::{
 pub use import::block_deals_projection::{
     BlockDealProjection, BlockDealsProjectionError, BlockDealsProjectionReader,
 };
+pub use import::classifications_projection::{
+    ClassificationProjection, ClassificationsProjectionError, ClassificationsProjectionReader,
+    ProjectedAssetClass,
+};
 pub use import::corporate_actions_projection::{
     CorporateActionProjection, CorporateActionsProjectionError, CorporateActionsProjectionReader,
 };
