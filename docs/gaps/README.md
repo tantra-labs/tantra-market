@@ -20,6 +20,7 @@ at the workspace root for cross-repo visibility.
 | [0015](0015-instrument-master-keying.md) | Normalizer `InstrumentMaster` indexes by bare symbol and empty-string token (high) | `crates/tantra-market-normalizer` |
 | [0016](0016-rest-client-timeouts-and-errors.md) | Snapshot REST clients: per-call client, no timeout, all non-2xx mapped to `Auth` (medium) | `crates/tantra-market-{dhan,zerodha}` |
 | [0017](0017-single-source-fee-and-options-breakeven-calculator.md) | Statutory fee schedules duplicated 4× (missing `FeeSchedulePort` impl) and no multi-leg exact-Decimal option payoff/break-even/spread-margin service (high; plan `0007`, root plan `0024`) | `crates/tantra-market-finance`, `crates/tantra-market-pricing` |
+| [0018](0018-mcx-cds-statutory-fee-schedule.md) | MCX/CDS statutory fees (CTT, stamp, SEBI) not sourced: `IndiaFeeSchedule` returns `PortError::Unavailable` for MCX/CDS (medium; follow-up to plan `0007`) | `crates/tantra-market-finance` |
 
 ## Closed gaps
 
