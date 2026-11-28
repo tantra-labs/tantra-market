@@ -29,6 +29,7 @@ pub mod calendar;
 pub mod costs;
 pub mod error;
 pub mod expiry;
+pub mod fee_port;
 pub mod null;
 pub mod profile;
 pub mod rules;
@@ -48,6 +49,9 @@ pub use costs::{
 };
 pub use error::{MarketError, Result};
 pub use expiry::{ExpiryRules, LastThursdayExpiry};
+pub use fee_port::{
+    RoundTripFeeEstimate, RoundTripLeg, ZeroFeeSchedule, estimate_structure_round_trip,
+};
 pub use null::{
     NullCalendar, NullCostSchedule, NullExpiryRules, NullInstrumentRulesProvider, NullMarginModel,
     NullMarketProfile, NullSymbolGrammar,
@@ -66,6 +70,8 @@ pub use universes::{StaticUniverse, Universe, UniverseSource};
 // Backward-compatible re-exports for India types when the feature is enabled
 #[cfg(feature = "india")]
 pub use india::calendar::nse::NseCalendar;
+#[cfg(feature = "india")]
+pub use india::costs::fee_schedule::{BrokerageRule, IndiaFeeSchedule};
 #[cfg(feature = "india")]
 pub use india::costs::model::{CostBreakdown, CostModel, Segment};
 #[cfg(feature = "india")]

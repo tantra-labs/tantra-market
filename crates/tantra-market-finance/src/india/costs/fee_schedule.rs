@@ -1,0 +1,228 @@
+//! Exact-`Decimal` Indian statutory fee schedule behind the L0 `FeeSchedulePort`.
+//!
+//! This is the single implementation L1/L3/L5 consume (tantra-market gap 0017 /
+//! plan 0007 Phase A); the f64 `CostModel` in this module tree is legacy.
+
+use rust_decimal::Decimal;
+use tantra_core::{
+    Currency, Exchange, FeeBreakdown, FeeEstimateRequest, FeeProduct, FeeSchedulePort,
+    InstrumentKind, Money, OrderSide, PortError, PortResult,
+};
+
+use super::segments::{SegmentProduct, exchange_turnover_charge, round_inr};
+
+/// Brokerage rule for one product class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BrokerageRule {
+    /// No brokerage.
+    Zero,
+    /// Flat amount per executed order (INR).
+    Flat {
+        /// Amount charged per order.
+        amount: Decimal,
+    },
+    /// Fraction of notional, capped per order (INR).
+    PercentCapped {
+        /// Fraction of notional (e.g. `0.0003` for 0.03%).
+        rate: Decimal,
+        /// Maximum charge per order.
+        cap: Decimal,
+    },
+}
+
+impl BrokerageRule {
+    /// Brokerage for an order of the given notional, rounded to 2dp.
+    /// Zero when `notional <= 0`.
+    pub fn charge(&self, notional: Decimal) -> Decimal {
+        if notional <= Decimal::ZERO {
+            return Decimal::ZERO;
+        }
+        match *self {
+            Self::Zero => Decimal::ZERO,
+            Self::Flat { amount } => round_inr(amount),
+            Self::PercentCapped { rate, cap } => {
+                let pct = notional.checked_mul(rate).unwrap_or(cap);
+                round_inr(pct.min(cap))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Product {
+    Delivery,
+    Intraday,
+    Futures,
+    Options,
+}
+
+/// Indian (NSE/BSE cash, NFO) statutory + brokerage schedule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndiaFeeSchedule {
+    id: String,
+    equity_brokerage: BrokerageRule,
+    futures_brokerage: BrokerageRule,
+    options_brokerage: BrokerageRule,
+}
+
+impl IndiaFeeSchedule {
+    /// Discount-broker 2026 profile, id `india-discount-2026-04`: equity and
+    /// futures 0.03% capped at INR 20, options flat INR 20.
+    pub fn discount_broker_2026() -> Self {
+        Self::with_brokerage(
+            "india-discount-2026-04",
+            BrokerageRule::PercentCapped {
+                rate: Decimal::new(3, 4),
+                cap: Decimal::new(20, 0),
+            },
+            BrokerageRule::PercentCapped {
+                rate: Decimal::new(3, 4),
+                cap: Decimal::new(20, 0),
+            },
+            BrokerageRule::Flat {
+                amount: Decimal::new(20, 0),
+            },
+        )
+    }
+
+    /// Custom brokerage with the same statutory legs.
+    pub fn with_brokerage(
+        id: impl Into<String>,
+        equity: BrokerageRule,
+        futures: BrokerageRule,
+        options: BrokerageRule,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            equity_brokerage: equity,
+            futures_brokerage: futures,
+            options_brokerage: options,
+        }
+    }
+}
+
+impl Default for IndiaFeeSchedule {
+    fn default() -> Self {
+        Self::discount_broker_2026()
+    }
+}
+
+fn resolve_product(request: &FeeEstimateRequest) -> PortResult<Product> {
+    let exchange = request.instrument.exchange();
+    if matches!(exchange, Exchange::Mcx | Exchange::Cds) {
+        // stand-in for tantra-market/docs/gaps/0018-mcx-cds-statutory-fee-schedule.md
+        return Err(PortError::Unavailable {
+            capability: "india_fee_schedule_mcx_cds",
+            gap_ref: "tantra-market/docs/gaps/0018",
+        });
+    }
+    match request.instrument_kind {
+        InstrumentKind::Index => Err(PortError::Unsupported("index is not tradable".into())),
+        InstrumentKind::Equity => {
+            if exchange == Exchange::Nfo {
+                return Err(PortError::CalculationFailed(
+                    "equity cannot trade on NFO".into(),
+                ));
+            }
+            match request.product {
+                FeeProduct::Delivery => Ok(Product::Delivery),
+                FeeProduct::Intraday => Ok(Product::Intraday),
+                FeeProduct::Carryforward => Err(PortError::CalculationFailed(
+                    "carry-forward product is invalid for cash equity".into(),
+                )),
+            }
+        }
+        InstrumentKind::Future | InstrumentKind::Option => {
+            if exchange != Exchange::Nfo {
+                return Err(PortError::CalculationFailed(
+                    "derivatives trade on NFO in this schedule".into(),
+                ));
+            }
+            if request.instrument_kind == InstrumentKind::Future {
+                Ok(Product::Futures)
+            } else {
+                Ok(Product::Options)
+            }
+        }
+    }
+}
+
+fn pct(notional: Decimal, rate: Decimal) -> PortResult<Decimal> {
+    notional
+        .checked_mul(rate)
+        .map(round_inr)
+        .ok_or_else(|| PortError::CalculationFailed("fee arithmetic overflow".into()))
+}
+
+impl FeeSchedulePort for IndiaFeeSchedule {
+    fn schedule_id(&self) -> &str {
+        &self.id
+    }
+
+    fn estimate_order_fees(&self, request: &FeeEstimateRequest) -> PortResult<FeeBreakdown> {
+        let product = resolve_product(request)?;
+        let zero = FeeBreakdown::zero(Currency::Inr);
+        let notional = request
+            .price
+            .value()
+            .checked_mul(request.quantity.value())
+            .ok_or_else(|| PortError::CalculationFailed("notional overflow".into()))?;
+        if notional <= Decimal::ZERO {
+            return Ok(zero);
+        }
+        let sell = request.side == OrderSide::Sell;
+
+        let rule = match product {
+            Product::Delivery | Product::Intraday => &self.equity_brokerage,
+            Product::Futures => &self.futures_brokerage,
+            Product::Options => &self.options_brokerage,
+        };
+        let brokerage = rule.charge(notional);
+
+        let stt_rate = match (product, sell) {
+            (Product::Delivery, _) => Decimal::new(1, 3),
+            (Product::Intraday, true) => Decimal::new(25, 5),
+            (Product::Futures, true) => Decimal::new(5, 4),
+            (Product::Options, true) => Decimal::new(15, 4),
+            _ => Decimal::ZERO,
+        };
+        let stt = pct(notional, stt_rate)?;
+
+        let stamp_rate = match (product, sell) {
+            (_, true) => Decimal::ZERO,
+            (Product::Delivery, false) => Decimal::new(15, 5),
+            (Product::Intraday, false) => Decimal::new(3, 5),
+            (Product::Futures, false) => Decimal::new(2, 5),
+            (Product::Options, false) => Decimal::new(3, 5),
+        };
+        let stamp = pct(notional, stamp_rate)?;
+
+        let exchange_charges = match product {
+            Product::Futures => {
+                exchange_turnover_charge(Exchange::Nfo, SegmentProduct::Futures, notional)
+            }
+            Product::Options => {
+                exchange_turnover_charge(Exchange::Nfo, SegmentProduct::Options, notional)
+            }
+            Product::Delivery | Product::Intraday => {
+                if request.instrument.exchange() == Exchange::Bse {
+                    pct(notional, Decimal::new(375, 7))?
+                } else {
+                    pct(notional, Decimal::new(297, 7))?
+                }
+            }
+        };
+        let sebi = pct(notional, Decimal::new(1, 6))?;
+        let gst = round_inr((brokerage + exchange_charges + sebi) * Decimal::new(18, 2));
+
+        Ok(FeeBreakdown {
+            brokerage: Money::inr(brokerage),
+            stt: Money::inr(stt),
+            exchange_charges: Money::inr(exchange_charges),
+            gst: Money::inr(gst),
+            stamp_duty: Money::inr(stamp),
+            sebi_charges: Money::inr(sebi),
+        })
+    }
+}

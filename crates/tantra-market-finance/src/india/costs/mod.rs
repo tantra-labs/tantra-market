@@ -1,6 +1,7 @@
 //! Transaction cost models for Indian markets.
 
 pub mod cash_equity;
+pub mod fee_schedule;
 pub mod model;
 pub mod segments;
 pub mod source;
@@ -13,6 +14,7 @@ use chrono::NaiveDate;
 use crate::costs::DatedCostScheduleSource;
 
 pub use cash_equity::NseCashEquitySchedule;
+pub use fee_schedule::{BrokerageRule, IndiaFeeSchedule};
 pub use model::{CostBreakdown, CostModel, Segment};
 pub use source::CostModelSource;
 pub use stt::SttRates;
