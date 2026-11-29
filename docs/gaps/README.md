@@ -20,6 +20,7 @@ at the workspace root for cross-repo visibility.
 | [0015](0015-instrument-master-keying.md) | Normalizer `InstrumentMaster` indexes by bare symbol and empty-string token (high) | `crates/tantra-market-normalizer` |
 | [0016](0016-rest-client-timeouts-and-errors.md) | Snapshot REST clients: per-call client, no timeout, all non-2xx mapped to `Auth` (medium) | `crates/tantra-market-{dhan,zerodha}` |
 | [0018](0018-mcx-cds-statutory-fee-schedule.md) | MCX/CDS statutory fees (CTT, stamp, SEBI) not sourced: `IndiaFeeSchedule` returns `PortError::Unavailable` for MCX/CDS (medium; follow-up to plan `0007`, implemented) | `crates/tantra-market-finance` |
+| [0019](0019-mcx-agri-commodity-fee-class.md) | MCX agricultural commodities priced at non-agri rates (CTT, ₹10/cr SEBI fee, non-agri MCX charge): `FeeEstimateRequest` has no commodity class (low; follow-up to gap `0018`) | `crates/tantra-market-finance`, `tantra-core` `FeeEstimateRequest` |
 
 ## Closed gaps
 
