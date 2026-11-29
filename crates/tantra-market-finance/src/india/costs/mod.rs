@@ -5,6 +5,7 @@ pub mod fee_schedule;
 pub mod model;
 pub mod segments;
 pub mod source;
+pub mod statutory;
 pub mod stt;
 
 use std::sync::Arc;

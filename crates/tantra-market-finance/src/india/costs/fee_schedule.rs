@@ -10,6 +10,10 @@ use tantra_core::{
 };
 
 use super::segments::{SegmentProduct, exchange_turnover_charge, round_inr};
+use super::statutory::{
+    cds_stamp_buy_rate, mcx_ctt_futures_sell_rate, mcx_ctt_options_sell_rate,
+    mcx_stamp_futures_buy_rate, mcx_stamp_options_buy_rate, sebi_turnover_fee_rate,
+};
 
 /// Brokerage rule for one product class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -53,11 +57,13 @@ impl BrokerageRule {
 enum Product {
     Delivery,
     Intraday,
-    Futures,
-    Options,
+    /// Futures on the given derivatives venue (NFO, MCX or CDS).
+    Futures(Exchange),
+    /// Options on the given derivatives venue (NFO, MCX or CDS).
+    Options(Exchange),
 }
 
-/// Indian (NSE/BSE cash, NFO) statutory + brokerage schedule.
+/// Indian (NSE/BSE cash, NFO, MCX, CDS) statutory + brokerage schedule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndiaFeeSchedule {
     id: String,
@@ -110,19 +116,13 @@ impl Default for IndiaFeeSchedule {
 
 fn resolve_product(request: &FeeEstimateRequest) -> PortResult<Product> {
     let exchange = request.instrument.exchange();
-    if matches!(exchange, Exchange::Mcx | Exchange::Cds) {
-        // stand-in for tantra-market/docs/gaps/0018-mcx-cds-statutory-fee-schedule.md
-        return Err(PortError::Unavailable {
-            capability: "india_fee_schedule_mcx_cds",
-            gap_ref: "tantra-market/docs/gaps/0018",
-        });
-    }
+    let derivatives_venue = matches!(exchange, Exchange::Nfo | Exchange::Mcx | Exchange::Cds);
     match request.instrument_kind {
         InstrumentKind::Index => Err(PortError::Unsupported("index is not tradable".into())),
         InstrumentKind::Equity => {
-            if exchange == Exchange::Nfo {
+            if derivatives_venue {
                 return Err(PortError::CalculationFailed(
-                    "equity cannot trade on NFO".into(),
+                    "equity trades on NSE or BSE".into(),
                 ));
             }
             match request.product {
@@ -134,15 +134,15 @@ fn resolve_product(request: &FeeEstimateRequest) -> PortResult<Product> {
             }
         }
         InstrumentKind::Future | InstrumentKind::Option => {
-            if exchange != Exchange::Nfo {
+            if !derivatives_venue {
                 return Err(PortError::CalculationFailed(
-                    "derivatives trade on NFO in this schedule".into(),
+                    "derivatives trade on NFO, MCX or CDS".into(),
                 ));
             }
             if request.instrument_kind == InstrumentKind::Future {
-                Ok(Product::Futures)
+                Ok(Product::Futures(exchange))
             } else {
-                Ok(Product::Options)
+                Ok(Product::Options(exchange))
             }
         }
     }
@@ -175,16 +175,20 @@ impl FeeSchedulePort for IndiaFeeSchedule {
 
         let rule = match product {
             Product::Delivery | Product::Intraday => &self.equity_brokerage,
-            Product::Futures => &self.futures_brokerage,
-            Product::Options => &self.options_brokerage,
+            Product::Futures(_) => &self.futures_brokerage,
+            Product::Options(_) => &self.options_brokerage,
         };
         let brokerage = rule.charge(notional);
 
+        // STT on NFO/cash, CTT on MCX (booked in `stt`), nothing on CDS.
         let stt_rate = match (product, sell) {
             (Product::Delivery, _) => Decimal::new(1, 3),
             (Product::Intraday, true) => Decimal::new(25, 5),
-            (Product::Futures, true) => Decimal::new(5, 4),
-            (Product::Options, true) => Decimal::new(15, 4),
+            (Product::Futures(Exchange::Mcx), true) => mcx_ctt_futures_sell_rate(),
+            (Product::Options(Exchange::Mcx), true) => mcx_ctt_options_sell_rate(),
+            (Product::Futures(Exchange::Cds) | Product::Options(Exchange::Cds), _) => Decimal::ZERO,
+            (Product::Futures(_), true) => Decimal::new(5, 4),
+            (Product::Options(_), true) => Decimal::new(15, 4),
             _ => Decimal::ZERO,
         };
         let stt = pct(notional, stt_rate)?;
@@ -193,17 +197,22 @@ impl FeeSchedulePort for IndiaFeeSchedule {
             (_, true) => Decimal::ZERO,
             (Product::Delivery, false) => Decimal::new(15, 5),
             (Product::Intraday, false) => Decimal::new(3, 5),
-            (Product::Futures, false) => Decimal::new(2, 5),
-            (Product::Options, false) => Decimal::new(3, 5),
+            (Product::Futures(Exchange::Mcx), false) => mcx_stamp_futures_buy_rate(),
+            (Product::Options(Exchange::Mcx), false) => mcx_stamp_options_buy_rate(),
+            (Product::Futures(Exchange::Cds) | Product::Options(Exchange::Cds), false) => {
+                cds_stamp_buy_rate()
+            }
+            (Product::Futures(_), false) => Decimal::new(2, 5),
+            (Product::Options(_), false) => Decimal::new(3, 5),
         };
         let stamp = pct(notional, stamp_rate)?;
 
         let exchange_charges = match product {
-            Product::Futures => {
-                exchange_turnover_charge(Exchange::Nfo, SegmentProduct::Futures, notional)
+            Product::Futures(venue) => {
+                exchange_turnover_charge(venue, SegmentProduct::Futures, notional)
             }
-            Product::Options => {
-                exchange_turnover_charge(Exchange::Nfo, SegmentProduct::Options, notional)
+            Product::Options(venue) => {
+                exchange_turnover_charge(venue, SegmentProduct::Options, notional)
             }
             Product::Delivery | Product::Intraday => {
                 if request.instrument.exchange() == Exchange::Bse {
@@ -213,7 +222,7 @@ impl FeeSchedulePort for IndiaFeeSchedule {
                 }
             }
         };
-        let sebi = pct(notional, Decimal::new(1, 6))?;
+        let sebi = pct(notional, sebi_turnover_fee_rate())?;
         let gst = round_inr((brokerage + exchange_charges + sebi) * Decimal::new(18, 2));
 
         Ok(FeeBreakdown {

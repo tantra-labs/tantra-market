@@ -172,24 +172,175 @@ fn futures_sell_golden() {
     );
 }
 
+// MCX / CDS contract notes (gap 0018). Rates: CTT 0.01% sell (non-agri futures, gap 0019) and
+// 0.05% sell on option premium; no STT/CTT on CDS; stamp 0.002% / 0.003% buy (MCX futures /
+// options), 0.0001% buy (CDS); SEBI ₹10/crore; MCX 0.0021% / 0.0418%, CDS 0.00035% turnover.
+// GST is 18% of brokerage + exchange + SEBI.
+
 #[test]
-fn error_cases() {
+fn mcx_futures_sell_golden() {
+    // Crude oil, 1 lot of 100 bbl at ₹6,000: notional ₹6,00,000.
     let s = IndiaFeeSchedule::default();
-    let mcx = req(
+    let r = req(
+        Exchange::Mcx,
+        InstrumentKind::Future,
+        OrderSide::Sell,
+        dec!(6000),
+        100,
+        FeeProduct::Carryforward,
+    );
+    let b = s.estimate_order_fees(&r).unwrap();
+    // brokerage min(0.03% = 180, 20); CTT 60; MCX 12.60; SEBI 0.60; no stamp on a sell;
+    // GST 18% of 33.20 = 5.976.
+    check(
+        &b,
+        [
+            dec!(20),
+            dec!(60),
+            dec!(12.60),
+            dec!(0.60),
+            dec!(0),
+            dec!(5.98),
+        ],
+        dec!(99.18),
+    );
+}
+
+#[test]
+fn mcx_futures_buy_has_no_ctt_and_pays_stamp() {
+    let s = IndiaFeeSchedule::default();
+    let r = req(
+        Exchange::Mcx,
+        InstrumentKind::Future,
+        OrderSide::Buy,
+        dec!(6000),
+        100,
+        FeeProduct::Carryforward,
+    );
+    let b = s.estimate_order_fees(&r).unwrap();
+    // Stamp 0.002% of 6,00,000 = 12; GST 18% of 33.20 = 5.976.
+    check(
+        &b,
+        [
+            dec!(20),
+            dec!(0),
+            dec!(12.60),
+            dec!(0.60),
+            dec!(12),
+            dec!(5.98),
+        ],
+        dec!(51.18),
+    );
+}
+
+#[test]
+fn mcx_options_buy_and_sell_golden() {
+    // 100 units at a ₹160 premium: premium turnover ₹16,000.
+    let s = IndiaFeeSchedule::default();
+    let buy = req(
         Exchange::Mcx,
         InstrumentKind::Option,
         OrderSide::Buy,
-        dec!(10),
-        1,
+        dec!(160),
+        100,
         FeeProduct::Carryforward,
     );
-    assert!(matches!(
-        s.estimate_order_fees(&mcx),
-        Err(PortError::Unavailable {
-            capability: "india_fee_schedule_mcx_cds",
-            ..
-        })
-    ));
+    // flat 20; MCX 0.0418% = 6.688; SEBI 0.016; stamp 0.003% = 0.48; GST 18% of 26.71 = 4.8078.
+    check(
+        &s.estimate_order_fees(&buy).unwrap(),
+        [
+            dec!(20),
+            dec!(0),
+            dec!(6.69),
+            dec!(0.02),
+            dec!(0.48),
+            dec!(4.81),
+        ],
+        dec!(32.00),
+    );
+    let sell = req(
+        Exchange::Mcx,
+        InstrumentKind::Option,
+        OrderSide::Sell,
+        dec!(160),
+        100,
+        FeeProduct::Carryforward,
+    );
+    // CTT 0.05% of premium = 8; no stamp on a sell.
+    check(
+        &s.estimate_order_fees(&sell).unwrap(),
+        [
+            dec!(20),
+            dec!(8),
+            dec!(6.69),
+            dec!(0.02),
+            dec!(0),
+            dec!(4.81),
+        ],
+        dec!(39.52),
+    );
+}
+
+#[test]
+fn cds_futures_buy_golden_and_no_stt_on_sell() {
+    // USDINR, 1 lot of 1,000 USD at ₹83.50: notional ₹83,500.
+    let s = IndiaFeeSchedule::default();
+    let buy = req(
+        Exchange::Cds,
+        InstrumentKind::Future,
+        OrderSide::Buy,
+        dec!(83.50),
+        1000,
+        FeeProduct::Carryforward,
+    );
+    // brokerage min(25.05, 20); NSE CDS 0.00035% = 0.29225; SEBI 0.0835; stamp 0.0001% = 0.0835;
+    // GST 18% of 20.37 = 3.6666.
+    check(
+        &s.estimate_order_fees(&buy).unwrap(),
+        [
+            dec!(20),
+            dec!(0),
+            dec!(0.29),
+            dec!(0.08),
+            dec!(0.08),
+            dec!(3.67),
+        ],
+        dec!(24.12),
+    );
+    let sell = req(
+        Exchange::Cds,
+        InstrumentKind::Future,
+        OrderSide::Sell,
+        dec!(83.50),
+        1000,
+        FeeProduct::Carryforward,
+    );
+    let b = s.estimate_order_fees(&sell).unwrap();
+    assert_eq!(b.stt.amount(), dec!(0), "no STT on currency derivatives");
+    assert_eq!(b.stamp_duty.amount(), dec!(0), "stamp is buy side only");
+}
+
+#[test]
+fn error_cases() {
+    let s = IndiaFeeSchedule::default();
+    // Cash equity does not trade on the derivative segments.
+    for ex in [Exchange::Mcx, Exchange::Cds, Exchange::Nfo] {
+        let eq = req(
+            ex,
+            InstrumentKind::Equity,
+            OrderSide::Buy,
+            dec!(10),
+            1,
+            FeeProduct::Delivery,
+        );
+        assert!(
+            matches!(
+                s.estimate_order_fees(&eq),
+                Err(PortError::CalculationFailed(_))
+            ),
+            "{ex:?}"
+        );
+    }
     let idx = req(
         Exchange::Nse,
         InstrumentKind::Index,
