@@ -1,7 +1,8 @@
 # HANDOFF — `tantra-market`
 
 **Status**: Plan 0007 implemented 2026-11-28 (gap 0017: `b35712d` fee port, `eca937b` option structure);
-follow-up gap 0018 (MCX/CDS fees) open; design-review plan 0006 (gaps 0011–0016) open.
+follow-up gap 0018 closed 2026-11-30 (`b582ae5`, MCX/CDS fees); gap 0019 (MCX agri rates) and
+design-review plan 0006 (gaps 0011–0016) open.
 
 ## Phase / Slice Status
 
@@ -28,7 +29,8 @@ follow-up gap 0018 (MCX/CDS fees) open; design-review plan 0006 (gaps 0011–001
 
 ## Immediate Next Step
 
-- Gap 0018 (MCX/CDS CTT + stamp/SEBI rates), or design-review plan 0006 gaps 0011–0016.
+- Design-review plan 0006 gaps 0011–0016, or gap 0019 (MCX agri commodity class; needs a
+  `tantra-core` `FeeEstimateRequest` field).
 
 ## Operating Invariants
 
