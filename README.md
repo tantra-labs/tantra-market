@@ -6,19 +6,13 @@ High-throughput market data ingestion, normalization, and indicator calculation 
 
 ## Subcrates
 
-- `tantra-market` — Unified market data facade
-- `tantra-market-core` — Core feed traits, order book structures, and bar aggregates
-- `tantra-market-feed` — Multi-provider connection multiplexer
-- `tantra-market-normalizer` — Normalization of heterogeneous broker ticks into canonical `Tick`
-- `tantra-market-indicators` — 100+ streaming technical indicators
-- `tantra-market-signals` — Event-driven signal generators
-- `tantra-market-store` — In-memory ring buffer & tick cache
-- `tantra-market-loaders` — Parquet & CSV historical tick/bar loaders
-- `tantra-market-finance` — Financial data series and macro feeds
-- `tantra-market-zerodha` — Zerodha Kite ticker WebSocket client
-- `tantra-market-upstox` — Upstox market data WebSocket client
-- `tantra-market-angelone` — Angel One SmartAPI WebSocket client
-- `tantra-market-fyers` — Fyers WebSocket market data client
+- `tantra-market` — Thin re-export facade (`tantra_market::{normalizer, pricing, signals, ...}`)
+- `tantra-market-core` — Feed ports (`MarketDataFeed`), `WsClient` transport, tick coalescing, reconnection
+- `tantra-market-finance` — Calendars, costs/fee schedule, F&O grammar, India market pack, plus `pricing` (Black-Scholes, option structures) and `normalizer` (instrument master, corporate actions)
+- `tantra-market-indicators` — Streaming technical indicators, screener predicates, plus `signals` (explainable signal detectors and rulesets)
+- `tantra-market-store` — Parquet lakehouse, dataset readers, tick store and recorders
+- `tantra-market-zerodha` — Zerodha Kite binary WebSocket feed
+- `tantra-market-dhan` — Dhan WebSocket feed adapter (skeleton)
 
 ## Build & Test
 

@@ -2,10 +2,8 @@
 
 > Tier 2A "Eye" of the Tantra event pipeline: ingest, normalize, and compute
 > on Indian market data. Ported from `honba-me`; now a pure-Rust workspace of
-> **14 crates** — seven implemented crates (`core`, `finance`, `normalizer`,
-> `indicators`, `signals`, `pricing`, `store`) and seven scaffolded stubs
-> awaiting real broker WebSocket protocols or consolidation away (`feed`,
-> `loaders`, `zerodha`, `upstox`, `fyers`, `angelone`, `dhan`).
+> **7 crates** (`tantra-market` facade, `core`, `finance` incl. `pricing` and
+> `normalizer`, `indicators` incl. `signals`, `store`, `zerodha`, `dhan`).
 
 ## 1. Bounded Context & Responsibility
 
@@ -18,9 +16,9 @@ flowchart LR
     Core --> Store["tantra-market-store (Lakehouse, readers)"]
     Store --> Domain["tantra-core (Tick / Bar) → tantra-ledger / tantra-runtime"]
     Core --> Finance["tantra-market-finance (calendar, costs, F&O grammar)"]
-    Finance --> Pricing["tantra-market-pricing (Black-Scholes)"]
+    Finance --> Pricing["tantra-market-finance::pricing (Black-Scholes)"]
     Store --> Indicators["tantra-market-indicators"]
-    Indicators --> Signals["tantra-market-signals"]
+    Indicators --> Signals["tantra-market-indicators::signals"]
 ```
 
 It provides: canonical feed ports (`MarketDataFeed`), shared WebSocket
@@ -29,23 +27,18 @@ instrument-master and corporate-actions normalizer, a streaming indicator
 catalog, explainable signal detectors, Black-Scholes pricing with exact
 `Decimal` Greeks, and a Hive-partitioned Parquet lakehouse.
 
-## 2. Workspace Topology — 14 Crates
+## 2. Workspace Topology — 7 Crates
+
+Root plan `0025` Phase 1 (2026-12-01) folded `tantra-market-pricing` and `tantra-market-normalizer` into `tantra-market-finance`, and `tantra-market-signals` into `tantra-market-indicators`.
 
 | Sub-Crate | Role | Status |
 | :--- | :--- | :--- |
+| `tantra-market` | Thin re-export facade (`normalizer`, `pricing`, `signals`, ...) | **Implemented** |
 | `tantra-market-core` | Canonical feed ports & shared machinery: `MarketDataFeed`, `Subscription`/`Mode`, `SymbolMapper`, `CoalescingTickBuffer`, `ReconnectionManager`, `MarketDataEnricher`, `FeedHealth`, `WsClient` + `ws_client.rs` transport | **Implemented** |
-| `tantra-market-finance` | Generic market contracts (`MarketCalendar`, `CostSchedule`, `InstrumentRules`, `SymbolGrammar`, `ExpiryRules`, `MarginModel`, `SettlementRules`, `MarketProfile`/`MarketRegistry`, `SessionBarAggregator`) + the `india` market pack (`NseCalendar`, `CostModel`/`SttRates`, `FnoContract` grammar, `Nifty50`, `IndiaMarketProfile`) + `null` offline test pack | **Implemented** |
-| `tantra-market-normalizer` | `InstrumentMaster` (Zerodha CSV / Upstox JSON / NSE equity CSV loaders) + `CorporateActions` price-adjustment engine | **Implemented** |
-| `tantra-market-indicators` | `Indicator` trait (GAT) + 32 streaming indicators + `screener` AST predicates + `render` contract | **Implemented** |
-| `tantra-market-signals` | Frozen reason catalogue (`REASON_CODES`), 13 detector specs, two horizon rulesets (`signals/day:v1`, `signals/swing:v1`), causal confluence `engine::compute` | **Implemented** |
-| `tantra-market-pricing` | `PricingModel` trait + `BlackScholesModel` (f64 internally, exact `Decimal` at the boundary), five Greeks, implied-volatility bisection | **Implemented** |
+| `tantra-market-finance` | Generic market contracts (`MarketCalendar`, `CostSchedule`, `InstrumentRules`, `SymbolGrammar`, `ExpiryRules`, `MarginModel`, `SettlementRules`, `MarketProfile`/`MarketRegistry`, `SessionBarAggregator`) + the `india` market pack (`NseCalendar`, `CostModel`/`SttRates`, `FnoContract` grammar, `Nifty50`, `IndiaMarketProfile`) + `null` offline test pack; `pricing` (`PricingModel` + `BlackScholesModel`, f64 internally, exact `Decimal` at the boundary, five Greeks, IV bisection, multi-leg option structures); `normalizer` (`InstrumentMaster` loaders for Zerodha CSV / Upstox JSON / NSE equity CSV + `CorporateActions` price adjustment) | **Implemented** |
+| `tantra-market-indicators` | `Indicator` trait (GAT) + streaming indicators + `screener` AST predicates + `render` contract; `signals` (frozen reason catalogue `REASON_CODES`, detector specs, `signals/day:v1` and `signals/swing:v1` rulesets, causal confluence `engine::compute`) | **Implemented** |
 | `tantra-market-store` | Parquet lakehouse v2 (`Decimal128(18,4)`), immutable `Dataset`/`ColumnarSlice`, `DatasetReader`, dated `CatalogInstrumentMaster`, `ParquetTickStore`, `LiveQuoteStore`, `BhavcopyConnector`, `TickRecorder`, `InMemoryTickReader`, `ReportWriter` exporters, legacy→canonical bridge | **Implemented** |
-| `tantra-market-feed` | Live feed facade | **Empty stub** (feed traits live in `core`, lakehouse in `store`) |
-| `tantra-market-loaders` | Historical loaders facade | **Empty stub** (loaders live in `store`) |
-| `tantra-market-zerodha` | Kite binary WebSocket feed | **Empty stub** |
-| `tantra-market-upstox` | Upstox feed | **Empty stub** |
-| `tantra-market-fyers` | Fyers feed | **Empty stub** |
-| `tantra-market-angelone` | Angel One feed | **Empty stub** |
+| `tantra-market-zerodha` | Kite Connect 3 binary WebSocket `MarketDataFeed` | **Implemented** |
 | `tantra-market-dhan` | Dhan WebSocket feed adapter | **Skeleton** — `DhanFeed` struct + `MarketDataFeed` impl returning an empty stream; no Dhan wire protocol |
 
 ## 3. Dependency & Layering
@@ -53,11 +46,9 @@ catalog, explainable signal detectors, Black-Scholes pricing with exact
 ```text
 pure compute (WASM-portable)          async / I/O
 ────────────────────────────          ─────────────
-tantra-market-indicators             tantra-market-core     (tokio, tokio-tungstenite)
-tantra-market-finance                tantra-market-store    (arrow, parquet, tokio)
-tantra-market-pricing                tantra-market-feed     (stub)
-tantra-market-signals                tantra-market-loaders  (stub)
-tantra-market-normalizer             tantra-market-{zerodha,upstox,fyers,angelone,dhan}
+tantra-market-indicators (+signals)  tantra-market-core     (tokio, tokio-tungstenite)
+tantra-market-finance (+pricing,     tantra-market-store    (arrow, parquet, tokio)
+  normalizer)                        tantra-market-{zerodha,dhan}
 ```
 
 * **Pure compute crates** (`indicators`, `signals`, `normalizer`, `finance`)
@@ -77,7 +68,7 @@ tantra-market-normalizer             tantra-market-{zerodha,upstox,fyers,angelon
   exceptions — Black-Scholes internals (`pricing`, f64 isolated behind the
   `Decimal` boundary) and the legacy `store::wire` types — never cross a
   public financial API as floats.
-* **Causal, clock-free signals**: `tantra-market-signals::engine::compute`
+* **Causal, clock-free signals**: `tantra-market-indicators::signals::engine::compute`
   reads only bars `<= N` for the signal at bar `N`; no clock, no I/O, no
   lookahead.
 * **Point-in-time data**: `CatalogInstrumentMaster` and `Lakehouse` partition

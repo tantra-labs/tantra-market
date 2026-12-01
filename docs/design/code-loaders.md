@@ -11,7 +11,7 @@ loaders. That responsibility was re-homed:
 * **Parquet/history loading** (`ParquetBarSource`, `DatasetReader`,
   `CatalogInstrumentMaster`, lakehouse readers) lives in
   `tantra-market-store`.
-* **Instrument-master loaders** in `tantra-market-normalizer` accept raw
+* **Instrument-master loaders** in `tantra-market-finance::normalizer` accept raw
   bytes directly (`load_zerodha_csv`, `load_upstox_json`, `load_nse_equity_csv`),
   so no filesystem-loading crate is needed on WASM targets.
 

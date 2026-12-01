@@ -33,7 +33,7 @@ Types: `FnoContract::Future`/`Option`, `FnoExpiry::Monthly`/`Weekly`,
 `OptionType::Call`/`Put`. Weekly month codes are `1..9` (Jan–Sep), `O` (Oct),
 `N` (Nov), `D` (Dec). `default_fno_lot_size` returns the standard index lots
 (NIFTY 25, BANKNIFTY 15, FINNIFTY 25, MIDCPNIFTY 50). `PriceParams::from_fno_contract`
-in `tantra-market-pricing` consumes this grammar.
+in `tantra-market-finance::pricing` consumes this grammar.
 
 ## Costs
 

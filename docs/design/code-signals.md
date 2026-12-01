@@ -1,6 +1,6 @@
-# `tantra-market-signals` — Explainable Signal Detectors Reference
+# `tantra-market-indicators::signals` — Explainable Signal Detectors Reference
 
-Documents `crates/tantra-market-signals/src/` (ADR 0031): a causal,
+Documents `crates/tantra-market-indicators/src/signals/` (ADR 0031): a causal,
 confluence-scored signal engine over a closed bar series. Pure — no clock, no
 I/O, no lookahead.
 

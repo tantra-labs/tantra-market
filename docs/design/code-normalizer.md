@@ -1,6 +1,6 @@
-# `tantra-market-normalizer` — Instrument Master & Corporate Actions Reference
+# `tantra-market-finance::normalizer` — Instrument Master & Corporate Actions Reference
 
-Documents `crates/tantra-market-normalizer/src/lib.rs`: in-memory instrument
+Documents `crates/tantra-market-finance/src/normalizer.rs`: in-memory instrument
 master and corporate-actions engine. Pure, WASM-portable (file loading lives
 in `tantra-market-loaders`/callers).
 

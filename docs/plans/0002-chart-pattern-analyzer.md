@@ -7,7 +7,7 @@ trade plans). Wire type: [`tantra-core` plan 0005](../../../tantra-core/docs/pla
 
 ## 0. Executive Summary & Objective
 
-Add a chart pattern analyzer to `tantra-market-signals`. For each pattern it detects, the analyzer reports exact `Decimal` **trade geometry**, not just a firing:
+Add a chart pattern analyzer to `tantra-market-indicators::signals`. For each pattern it detects, the analyzer reports exact `Decimal` **trade geometry**, not just a firing:
 
 - **breakout level**: the entry trigger
 - **invalidation level**: the structural stop
@@ -19,7 +19,7 @@ The `TradePlanner` (core plan 0005) can then build entry, SL and targets from pr
 
 ## 1. Context & Gaps Covered
 
-**Existing in `crates/tantra-market-signals/src/`:**
+**Existing in `crates/tantra-market-indicators/src/signals/`:**
 - `Detector` trait (`detector.rs`) operating over `Series` (`series.rs`), which converts all bar OHLCV into `Vec<f64>` and drops `DateTime<Utc>` timestamps (`days: Vec<i64>` only).
 - `Firing { code, bar, detail, evidence: Vec<(&str, f64)> }` and `engine::Signal` (local `f64`-weighted struct, distinct from `tantra_core::Signal`).
 - `detectors/price_action.rs`: `Candlestick` (engulfing, hammer, shooting star), `BreakOfStructure`, `FractalPivot { span }` (confirmed causally at `i + span`).
@@ -82,7 +82,7 @@ Returns `tantra_core::ChartPattern` (core plan 0005 §2a):
 
 ## 3. Test Plan (TDD)
 
-All tests go in `crates/tantra-market-signals/tests/`:
+All tests go in `crates/tantra-market-indicators/tests/ (`signals_*`)`:
 - `chart_patterns_unit.rs`: hand-built `Bar` fixtures per pattern asserting exact `Decimal` breakout, invalidation, target, `stage`, and `confirmed_at`.
 - `chart_patterns_causal.rs`: proptest verifying that truncating `bars` after index `i` never changes any `ChartPattern` with `armed_at <= bars[i].timestamp` or `confirmed_at <= Some(bars[i].timestamp)` (strict no-repaint).
 - `chart_patterns_golden.rs`: golden JSON of patterns detected on frozen NSE bar extracts.
@@ -95,7 +95,7 @@ All tests go in `crates/tantra-market-signals/tests/`:
 
 - L2 crate. Depends on L0 `tantra-core` (for `Bar`, `Timeframe`, `ChartPattern`) and L2 `tantra-market-indicators` only.
 - `TradePlanner` stays in L0 core and receives `ChartPattern` through `PlannerInputs.pattern` (zero upward edges).
-- Must stay WASM-compatible where `tantra-market-signals` already is.
+- Must stay WASM-compatible where `tantra-market-indicators::signals` already is.
 - Consumers:
   - `tantra-runtime` signal scan and backtest (`tantra-runtime` plan `0006`)
   - `tantra-ffi` bindings (`tantra-ffi` plan `0004`)

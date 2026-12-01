@@ -20,7 +20,7 @@ change is tracked in `tantra-core` (to confirm in T22.1) and is not specified he
 ## 1. Context & Gaps Covered
 
 - `Indicator` (`tantra-market-indicators/src/indicator.rs`) has a GAT `Input<'a>` and is not object-safe.
-- `render.rs` exposes `CATALOG: [&str; 8]` (names only); `tantra-market-signals::catalog::DETECTORS` lists 8
+- `render.rs` exposes `CATALOG: [&str; 8]` (names only); `tantra-market-indicators::signals::catalog::DETECTORS` lists 8
   `DetectorSpec { name, codes }` unlinked to indicators.
 - `atr.rs` is `f64` internally (`prev_close`, `seed_trs`, `atr`; `update_hlc(f64,f64,f64) -> Option<f64>`),
   violating Zero-Floats and blocking price-level composites. Tracked in gap 0009 (filed with this plan).
@@ -32,7 +32,7 @@ change is tracked in `tantra-core` (to confirm in T22.1) and is not specified he
 
 ```text
 crates/tantra-market-library/
-  Cargo.toml            # deps: tantra-core, tantra-market-indicators, tantra-market-signals, serde, serde_yaml(or toml), thiserror
+  Cargo.toml            # deps: tantra-core, tantra-market-indicators, tantra-market-indicators::signals, serde, serde_yaml(or toml), thiserror
   src/lib.rs            # re-exports; no I/O, no clocks
   src/manifest.rs       # parse front-matter -> tantra_core::library::EntryDescriptor + body: &'static str
   src/registry.rs       # Registry { entries: BTreeMap<EntryId, Entry> }
@@ -158,7 +158,7 @@ published math in T22.2 before freezing goldens.
 **`ind.reversal-bars`** — bullish: new N-bar low, close in upper half of the bar, bar below Alligator; mirror
 for bearish. Exact rules confirmed in T22.2 (root plan 0016 §7.1).
 
-### 2.9 Detectors (T22.2) — emit `tantra-market-signals::Signal`
+### 2.9 Detectors (T22.2) — emit `tantra-market-indicators::signals::Signal`
 
 New: `det.pr-center-step`, `det.pr-trend-regime` (param `k`, last K steps all up/down), `det.pr-zone-touch`
 (`side: support|resistance`; low <= S1 / high >= R1), `det.pr-zone-close-break` (close beyond R1/S1 without a
@@ -200,6 +200,6 @@ copied; `provenance` records origin; licence review is a T22.1 exit gate.
 
 1. Front-matter format: YAML vs TOML (YAML proposed; `serde_yaml` wasm-clean — confirm in T22.1).
 2. Does CMO migrate to Decimal as part of VIDYA, or does VIDYA ship on a Decimal CMO sibling? (T22.2)
-3. `Signal` metadata field for pinned trigger level — additive change to `tantra-market-signals::engine`.
+3. `Signal` metadata field for pinned trigger level — additive change to `tantra-market-indicators::signals::engine`.
 4. Whether recipes' manifests live in this crate (proposed, root plan 0016 §7.2); execution stays in `tantra-strategies`.
 5. Licence outcome for LuxAlgo-derived ideas (root plan 0016 §7.4) gates T22.2 merges.

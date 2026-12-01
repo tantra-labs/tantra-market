@@ -1,6 +1,6 @@
-# `tantra-market-pricing` — Derivatives Pricing Reference
+# `tantra-market-finance::pricing` — Derivatives Pricing Reference
 
-Documents `crates/tantra-market-pricing/src/lib.rs`: the `PricingModel` trait
+Documents `crates/tantra-market-finance/src/pricing/mod.rs`: the `PricingModel` trait
 and its `BlackScholesModel` implementation with all five Greeks as exact
 `Decimal` values at the API boundary.
 

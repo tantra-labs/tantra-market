@@ -22,7 +22,7 @@ The review found that the live feed path is not resilient: `WsClient` does not r
 Plan-only items (no standalone gap doc):
 
 - R1 — Feed port: failover, replay and sharding. `MarketDataFeed` (`crates/tantra-market-core/src/lib.rs:94-111`) returns an unfiltered shared broadcast per `subscribe`, has no sequence/gap model or `FeedEvent`, no failover arbiter, no `ReplayFeed`, and `KiteFeed` has a single `WsClient` (`crates/tantra-market-zerodha/src/lib.rs:50-60`) against Kite's per-key socket and 3000-instrument limits.
-- R2 — Pricing numeric core. `crates/tantra-market-pricing/src/lib.rs:225-239` uses an A&S CDF (error < 7.5e-8) and `~366-379` an absolute 1e-9 IV tolerance with a fixed bracket; only Black-Scholes exists. Five duplicate erf/norm_cdf copies exist elsewhere in the workspace (agent, ui-core, core) plus Python `tantra-ffi/python/tantra/options.py:117-240`. See root gap 0015.
+- R2 — Pricing numeric core. `crates/tantra-market-finance/src/pricing/mod.rs:225-239` uses an A&S CDF (error < 7.5e-8) and `~366-379` an absolute 1e-9 IV tolerance with a fixed bracket; only Black-Scholes exists. Five duplicate erf/norm_cdf copies exist elsewhere in the workspace (agent, ui-core, core) plus Python `tantra-ffi/python/tantra/options.py:117-240`. See root gap 0015.
 - R3 — Indicator layer. The `Indicator` trait (`crates/tantra-market-indicators/src/indicator.rs:10-30`) is not object-safe; constructors `assert!` on bad periods (`sma.rs`); orphan 1-line `mod.rs` stubs exist in six folders; Python and TS copies duplicate the Rust set (exact `Decimal` indicator internals landed 2026-11-24, closing gap 0009). See root gap 0016.
 - R4 — `tantra-market-finance` scope: roughly 6k LOC of research studies in `crates/tantra-market-finance/src/studies/` sit in L2 and are consumed by `experimental_analysis.rs` in runtime; `tantra-ledger` (L1) depends on the whole crate (upward edge). See root plan 0019 P4.1/P4.2.
 - R5 — Feed lifecycle and observability: `connect()` spawns decode tasks with dropped handles and no `CancellationToken`; `FeedHealth` lacks last-tick age and staleness; no metrics; `TickRecorder` is embedded in the REST process so N replicas would each open a broker socket and write the same lakehouse; Dhan URL constants are hard-coded (`crates/tantra-market-dhan/src/lib.rs:44-46`). See root plan 0022.
@@ -36,7 +36,7 @@ Plan-only items (no standalone gap doc):
 4. Gap 0016: shared timeout-configured transport, status-to-error mapping, redacted credentials type.
 5. Gap 0015: key by `(Exchange, symbol)`, no empty-string tokens.
 
-**Gate**: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `make check`, `cargo test -p tantra-market-core --profile prod`, `cargo test -p tantra-market-dhan --profile prod`, `cargo test -p tantra-market-zerodha --profile prod`, `cargo test -p tantra-market-normalizer --profile prod`, `make prod`.
+**Gate**: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `make check`, `cargo test -p tantra-market-core --profile prod`, `cargo test -p tantra-market-dhan --profile prod`, `cargo test -p tantra-market-zerodha --profile prod`, `cargo test -p tantra-market-finance::normalizer --profile prod`, `make prod`.
 
 ### Phase B — Structural refactors
 1. ~~Gap 0010 steps 1-2~~ (**closed 2026-11-25**): `WsHandshake` port and `on_connected` replay plus `fetch_snapshot` gap-fill.
@@ -46,7 +46,7 @@ Plan-only items (no standalone gap doc):
 5. R3: `DynIndicator` / `IndicatorSpec`, `Result` constructors, remove orphan stubs, shared golden fixtures under `tests/golden/indicators/`.
 6. R4: split `tantra-market-finance` into a thin L2 calendar/rules/costs crate and a studies crate placed in L3; add `tests/dependency_rules.rs`.
 
-**Gate**: Phase A gate plus `cargo test -p tantra-market-store --profile prod`, `cargo test -p tantra-market-pricing --profile prod`, `cargo test -p tantra-market-indicators --profile prod`; cross-language lakehouse test run from `tantra-data` with `pytest -q`.
+**Gate**: Phase A gate plus `cargo test -p tantra-market-store --profile prod`, `cargo test -p tantra-market-finance --profile prod`, `cargo test -p tantra-market-indicators --profile prod`; cross-language lakehouse test run from `tantra-data` with `pytest -q`.
 
 ### Phase C — Deployment readiness
 1. Gap 0013: `LakehouseFs` port with `LocalFs` and `object_store` impls, manifest-pruned lazy readers, byte-bounded LRU, `spawn_blocking` decode.

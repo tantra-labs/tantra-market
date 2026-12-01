@@ -17,7 +17,7 @@ at the workspace root for cross-repo visibility.
 | [0012](0012-coalescer-tick-loss.md) | `drain_coalesced` drops ticks it could not send; coalescer and enricher are dead code (high) | `crates/tantra-market-core` |
 | [0013](0013-store-memory-bounds-and-object-store.md) | Tick/OI/instrument stores load whole datasets into RAM; no object-store abstraction (high) | `crates/tantra-market-store` |
 | [0014](0014-lakehouse-writer-ref-cas.md) | Lakehouse v3 dual writers: non-CAS ref update, TOCTOU part naming, duplicated schemas (high) | `crates/tantra-market-store` |
-| [0015](0015-instrument-master-keying.md) | Normalizer `InstrumentMaster` indexes by bare symbol and empty-string token (high) | `crates/tantra-market-normalizer` |
+| [0015](0015-instrument-master-keying.md) | Normalizer `InstrumentMaster` indexes by bare symbol and empty-string token (high) | `crates/tantra-market-finance` (`normalizer`) |
 | [0016](0016-rest-client-timeouts-and-errors.md) | Snapshot REST clients: per-call client, no timeout, all non-2xx mapped to `Auth` (medium) | `crates/tantra-market-{dhan,zerodha}` |
 | [0019](0019-mcx-agri-commodity-fee-class.md) | MCX agricultural commodities priced at non-agri rates (CTT, ₹10/cr SEBI fee, non-agri MCX charge): `FeeEstimateRequest` has no commodity class (low; follow-up to gap `0018`) | `crates/tantra-market-finance`, `tantra-core` `FeeEstimateRequest` |
 | [0020](0020-options-intraday-oi-timeseries-and-futures-buildup-projections.md) | Missing minute-level option-chain OI/straddle timeseries reader and 50-session futures buildup/cycle projections (`Options Lab` & `Futures Lab`, medium) | `crates/tantra-market-store`, `crates/tantra-market-indicators` |
