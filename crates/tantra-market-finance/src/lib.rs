@@ -30,7 +30,11 @@ pub mod costs;
 pub mod error;
 pub mod expiry;
 pub mod fee_port;
+pub mod normalizer;
 pub mod null;
+/// Option pricing needs the India F&O grammar (`FnoContract`, `OptionType`).
+#[cfg(feature = "india")]
+pub mod pricing;
 pub mod profile;
 pub mod rules;
 pub mod settlement;

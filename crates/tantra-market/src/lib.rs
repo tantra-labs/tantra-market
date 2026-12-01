@@ -6,8 +6,8 @@
 
 pub use tantra_market_core as core;
 pub use tantra_market_finance as finance;
+pub use tantra_market_finance::normalizer;
+pub use tantra_market_finance::pricing;
 pub use tantra_market_indicators as indicators;
-pub use tantra_market_normalizer as normalizer;
-pub use tantra_market_pricing as pricing;
-pub use tantra_market_signals as signals;
+pub use tantra_market_indicators::signals;
 pub use tantra_market_store as store;

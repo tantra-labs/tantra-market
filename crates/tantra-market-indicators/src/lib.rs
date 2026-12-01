@@ -59,6 +59,7 @@ pub mod rma;
 pub mod roc;
 pub mod rsi;
 pub mod screener;
+pub mod signals;
 pub mod sma;
 pub mod stochastic;
 pub mod supertrend;

@@ -383,7 +383,7 @@ impl ReconnectionManager {
 /// Scrip price band and microstructure enrichment for market data ticks.
 ///
 /// Wraps incoming raw broker ticks and enriches them with:
-/// - Dynamic scrip price bands (queried from tantra-market-normalizer / daily Bhavcopy).
+/// - Dynamic scrip price bands (queried from tantra-market-finance::normalizer / daily Bhavcopy).
 /// - Prev close, 52-week high/low, and day open.
 /// - Monotonically calculated intraday VWAP.
 #[derive(Debug, Clone, Default)]

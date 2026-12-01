@@ -9,9 +9,6 @@ description = "Facade of the tantra-market bounded context (Eye): re-exports the
 
 [dependencies]
 tantra-market-core = { workspace = true }
-tantra-market-normalizer = { workspace = true }
 tantra-market-indicators = { workspace = true }
-tantra-market-signals = { workspace = true }
 tantra-market-store = { workspace = true }
 tantra-market-finance = { workspace = true }
-tantra-market-pricing = { workspace = true }
