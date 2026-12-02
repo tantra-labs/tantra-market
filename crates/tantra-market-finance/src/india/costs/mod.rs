@@ -3,10 +3,10 @@
 pub mod cash_equity;
 pub mod fee_schedule;
 pub mod model;
-pub mod segments;
 pub mod source;
-pub mod statutory;
 pub mod stt;
+
+pub use tantra_ledger::journal::{segments, statutory};
 
 use std::sync::Arc;
 
