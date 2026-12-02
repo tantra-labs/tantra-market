@@ -1,7 +1,6 @@
 [workspace]
 resolver = "2"
 members = [
-  "crates/tantra-market",
   "crates/tantra-market-core",
   "crates/tantra-market-dhan",
   "crates/tantra-market-indicators",
@@ -22,7 +21,6 @@ repository = "https://github.com/tantra-labs/tantra-market"
 tantra-core = { path = "../tantra-core" }
 tantra-ledger = { path = "../tantra-ledger/crates/tantra-ledger" }
 # Internal market-data crates (Tier 2A port of honba-me)
-tantra-market = { path = "crates/tantra-market" }
 tantra-market-core = { path = "crates/tantra-market-core" }
 tantra-market-dhan = { path = "crates/tantra-market-dhan" }
 tantra-market-finance = { path = "crates/tantra-market-finance" }

@@ -6,7 +6,6 @@ High-throughput market data ingestion, normalization, and indicator calculation 
 
 ## Subcrates
 
-- `tantra-market` — Thin re-export facade (`tantra_market::{normalizer, pricing, signals, ...}`)
 - `tantra-market-core` — Feed ports (`MarketDataFeed`), `WsClient` transport, tick coalescing, reconnection
 - `tantra-market-finance` — Calendars, costs/fee schedule, F&O grammar, India market pack, plus `pricing` (Black-Scholes, option structures) and `normalizer` (instrument master, corporate actions)
 - `tantra-market-indicators` — Streaming technical indicators, screener predicates, plus `signals` (explainable signal detectors and rulesets)
