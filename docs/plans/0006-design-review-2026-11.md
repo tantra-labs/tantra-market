@@ -17,7 +17,7 @@ The review found that the live feed path is not resilient: `WsClient` does not r
 | [0013](../gaps/0013-store-memory-bounds-and-object-store.md) | Store memory bounds and object-store port | deployment | high |
 | [0014](../gaps/0014-lakehouse-writer-ref-cas.md) | Lakehouse writer ref CAS and part naming | design-flaw | high |
 | [0015](../gaps/0015-instrument-master-keying.md) | Instrument master keying by `(Exchange, symbol)` | design-flaw | high |
-| [0016](../gaps/0016-rest-client-timeouts-and-errors.md) | REST client timeouts and error mapping | design-flaw | medium |
+| 0016 *(closed 2026-12-03, `a35f767`)* | REST client timeouts and error mapping | design-flaw | medium |
 
 Plan-only items (no standalone gap doc):
 
