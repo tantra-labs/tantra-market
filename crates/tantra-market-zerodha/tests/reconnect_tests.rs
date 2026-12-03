@@ -22,8 +22,10 @@ struct DynamicToken {
 
 #[async_trait]
 impl TokenProvider for DynamicToken {
-    async fn access_token(&self) -> Result<String, MdError> {
-        Ok(self.current.lock().unwrap().clone())
+    async fn access_token(&self) -> Result<tantra_core::SecretString, MdError> {
+        Ok(tantra_core::SecretString::new(
+            self.current.lock().unwrap().clone(),
+        ))
     }
 }
 

@@ -5,6 +5,7 @@
 //! Canonical market data feed interfaces, broker symbol mapping, backpressure coalescing,
 //! and WebSocket reconnection state management for Indian equities.
 
+pub mod http;
 pub mod ws_client;
 
 use async_trait::async_trait;
@@ -17,6 +18,8 @@ use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::{Mutex, RwLock, mpsc};
 
+pub use http::{DEFAULT_SNAPSHOT_TIMEOUT, snapshot_status_error, snapshot_transport_error};
+use tantra_core::SecretString;
 pub use tantra_core::{Bar, DepthLevel, Exchange, InstrumentId, Price, PriceBand, Quantity, Tick};
 pub use ws_client::{
     OnConnectedHook, StaticHandshake, WsClient, WsConfig, WsConnectTarget, WsConnectionState,
@@ -28,26 +31,26 @@ pub use ws_client::{
 #[async_trait]
 pub trait TokenProvider: Send + Sync {
     /// Return the active access token for broker authentication.
-    async fn access_token(&self) -> Result<String, MdError>;
+    async fn access_token(&self) -> Result<SecretString, MdError>;
 }
 
 /// In-memory [`TokenProvider`] supporting live token rotation via [`Self::set_token`].
 pub struct StaticTokenProvider {
-    token: RwLock<String>,
+    token: RwLock<SecretString>,
 }
 
 impl StaticTokenProvider {
     /// Construct a provider initialized with the given token.
     pub fn new(token: impl Into<String>) -> Self {
         Self {
-            token: RwLock::new(token.into()),
+            token: RwLock::new(SecretString::new(token)),
         }
     }
 
     /// Replace the active access token for subsequent handshakes and REST snapshots.
     pub async fn set_token(&self, token: impl Into<String>) {
         let mut guard = self.token.write().await;
-        *guard = token.into();
+        *guard = SecretString::new(token);
     }
 }
 
@@ -61,7 +64,7 @@ impl fmt::Debug for StaticTokenProvider {
 
 #[async_trait]
 impl TokenProvider for StaticTokenProvider {
-    async fn access_token(&self) -> Result<String, MdError> {
+    async fn access_token(&self) -> Result<SecretString, MdError> {
         Ok(self.token.read().await.clone())
     }
 }
@@ -115,6 +118,13 @@ pub enum MdError {
     /// Stream timeout.
     #[error("market data stream timeout")]
     Timeout,
+
+    /// Broker REST API rate limit hit (HTTP 429).
+    #[error("market data rate limited")]
+    RateLimited {
+        /// Server-suggested wait before retrying, when provided.
+        retry_after: Option<std::time::Duration>,
+    },
 }
 
 /// Feed health status with heartbeat and latency metrics.

@@ -27,6 +27,8 @@ pub mod protocol;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -37,9 +39,10 @@ use protocol::{
 use rust_decimal::Decimal;
 use tantra_core::{DepthLevel, Exchange, InstrumentId, Price, Quantity, Tick};
 use tantra_market_core::{
-    ConnectionStatus, FeedHealth, MarketDataFeed, MdError, Mode, ReconnectionManager,
-    StaticTokenProvider, Subscription, SymbolMapper, TokenProvider, WsClient, WsConfig,
-    WsConnectTarget, WsError, WsHandshake, WsResult,
+    ConnectionStatus, DEFAULT_SNAPSHOT_TIMEOUT, FeedHealth, MarketDataFeed, MdError, Mode,
+    ReconnectionManager, StaticTokenProvider, Subscription, SymbolMapper, TokenProvider, WsClient,
+    WsConfig, WsConnectTarget, WsError, WsHandshake, WsResult, snapshot_status_error,
+    snapshot_transport_error,
 };
 use tokio::sync::{RwLock, broadcast, mpsc};
 use tokio_stream::StreamExt;
@@ -70,8 +73,10 @@ impl WsHandshake for DhanHandshake {
             .await
             .map_err(|e| WsError::Connection(e.to_string()))?;
         let url = format!(
-            "{}?version=2&token={token}&clientId={}&authType=2",
-            self.ws_base_url, self.client_id
+            "{}?version=2&token={}&clientId={}&authType=2",
+            self.ws_base_url,
+            token.expose_secret(),
+            self.client_id
         );
         Ok(WsConnectTarget::new(url))
     }
@@ -82,6 +87,8 @@ pub struct DhanFeed {
     client_id: String,
     ws_base_url: String,
     rest_quote_url: String,
+    http: reqwest::Client,
+    snapshot_timeout_ms: Arc<AtomicU64>,
     token_provider: Arc<dyn TokenProvider>,
     static_token: Option<Arc<StaticTokenProvider>>,
     ws_client: Arc<WsClient>,
@@ -183,6 +190,9 @@ impl DhanFeed {
         static_token: Option<Arc<StaticTokenProvider>>,
         ws_config: WsConfig,
     ) -> Self {
+        let http = reqwest::Client::new();
+        let snapshot_timeout_ms =
+            Arc::new(AtomicU64::new(DEFAULT_SNAPSHOT_TIMEOUT.as_millis() as u64));
         let handshake = Arc::new(DhanHandshake {
             client_id: client_id.clone(),
             ws_base_url: ws_base_url.clone(),
@@ -201,6 +211,8 @@ impl DhanFeed {
         let hook_client_id = client_id.clone();
         let hook_rest_url = rest_quote_url.clone();
         let hook_token_provider = token_provider.clone();
+        let hook_http = http.clone();
+        let hook_timeout = snapshot_timeout_ms.clone();
         ws_client.set_on_connected(Arc::new(move |is_reconnect| {
             let weak_ws = weak_ws.clone();
             let reconnection = hook_reconnection.clone();
@@ -209,6 +221,8 @@ impl DhanFeed {
             let client_id = hook_client_id.clone();
             let rest_url = hook_rest_url.clone();
             let token_provider = hook_token_provider.clone();
+            let http = hook_http.clone();
+            let timeout_ms = hook_timeout.clone();
             Box::pin(async move {
                 let Some(ws) = weak_ws.upgrade() else {
                     return Ok(());
@@ -233,6 +247,8 @@ impl DhanFeed {
                         .map(|s| s.instrument.clone())
                         .collect();
                     match fetch_dhan_snapshot(
+                        &http,
+                        Duration::from_millis(timeout_ms.load(Ordering::Relaxed)),
                         &client_id,
                         &rest_url,
                         token_provider.as_ref(),
@@ -261,6 +277,8 @@ impl DhanFeed {
             client_id,
             ws_base_url,
             rest_quote_url,
+            http,
+            snapshot_timeout_ms,
             token_provider,
             static_token,
             ws_client,
@@ -269,6 +287,14 @@ impl DhanFeed {
             ticks,
             decode_task: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    /// Override the per-request timeout for REST snapshot calls (default
+    /// [`DEFAULT_SNAPSHOT_TIMEOUT`]); also applies to the reconnect gap-fill hook.
+    pub fn with_snapshot_timeout(self, timeout: Duration) -> Self {
+        self.snapshot_timeout_ms
+            .store(timeout.as_millis() as u64, Ordering::Relaxed);
+        self
     }
 
     /// Rotate the static access token used on the next reconnect handshake and snapshot call.
@@ -452,6 +478,8 @@ async fn send_dhan_subscriptions(
 }
 
 async fn fetch_dhan_snapshot(
+    http: &reqwest::Client,
+    timeout: Duration,
     client_id: &str,
     rest_quote_url: &str,
     token_provider: &dyn TokenProvider,
@@ -470,27 +498,33 @@ async fn fetch_dhan_snapshot(
         return Ok(Vec::new());
     }
     let access_token = token_provider.access_token().await?;
-    let client = reqwest::Client::new();
-    let response = client
+    let response = http
         .post(rest_quote_url)
         .header("Accept", "application/json")
         .header("Content-Type", "application/json")
-        .header("access-token", access_token)
+        .header("access-token", access_token.expose_secret())
+        .timeout(timeout)
         .header("client-id", client_id)
         .json(&body)
         .send()
         .await
-        .map_err(|e| MdError::Transport(e.to_string()))?;
+        .map_err(|e| snapshot_transport_error(e, "Dhan market-quote snapshot"))?;
     let status = response.status();
     if !status.is_success() {
-        return Err(MdError::Auth(format!(
-            "Dhan market-quote snapshot failed with HTTP {status}"
-        )));
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok());
+        return Err(snapshot_status_error(
+            status,
+            retry_after,
+            "Dhan market-quote snapshot",
+        ));
     }
     let payload: serde_json::Value = response
         .json()
         .await
-        .map_err(|e| MdError::Transport(e.to_string()))?;
+        .map_err(|e| snapshot_transport_error(e, "Dhan market-quote snapshot decode"))?;
     let now = Utc::now();
     let mut ticks = Vec::new();
     let mapper_guard = mapper.read().await;
@@ -670,6 +704,8 @@ impl MarketDataFeed for DhanFeed {
 
     async fn fetch_snapshot(&self, instruments: &[InstrumentId]) -> Result<Vec<Tick>, MdError> {
         fetch_dhan_snapshot(
+            &self.http,
+            Duration::from_millis(self.snapshot_timeout_ms.load(Ordering::Relaxed)),
             &self.client_id,
             &self.rest_quote_url,
             self.token_provider.as_ref(),
