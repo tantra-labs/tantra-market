@@ -211,6 +211,19 @@ async fn catalog_without_display_name_column_still_loads() {
     let reliance = InstrumentId::try_new(Exchange::Nse, "RELIANCE-EQ").unwrap();
     let instrument = master.get_instrument(&reliance).await.unwrap().unwrap();
     assert_eq!(instrument.display_name(), None);
+
+    // freeze_qty is read exactly (1500.0000 scaled), never via f64.
+    let as_of = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+    let snapshot = master.snapshot(as_of).await.unwrap();
+    assert_eq!(
+        snapshot[0].freeze_qty,
+        tantra_core::Quantity::from_u64(1500)
+    );
+    let limits = master.freeze_limits(as_of).await.unwrap();
+    assert_eq!(
+        limits,
+        vec![(reliance, tantra_core::Quantity::from_u64(1500))]
+    );
 }
 
 #[tokio::test]

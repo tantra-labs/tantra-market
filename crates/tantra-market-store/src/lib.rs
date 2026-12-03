@@ -30,6 +30,7 @@ pub mod parquet_ticks;
 pub mod reader;
 /// Live tick recorder daemon flushing to the lakehouse.
 pub mod recorder;
+pub mod reference_price_bands;
 pub mod ticks;
 
 pub use buildup::{BuildupAnalyzer, BuildupClass, BuildupReader, BuildupSignal, classify_buildup};
@@ -95,6 +96,9 @@ pub use parquet_ticks::{
 pub use ports::{ChainContract, ChainReader};
 pub use reader::{DatasetReader, ReaderError};
 pub use recorder::{RecorderConfig, RecorderStats, TickRecorder};
+pub use reference_price_bands::{
+    PriceBandProjectionError, PriceBandProjectionReader, PriceBandRead,
+};
 pub use ticks::InMemoryTickReader;
 
 /// Local port traits and data types (replaces the deleted `honba-kokoro-ports`).

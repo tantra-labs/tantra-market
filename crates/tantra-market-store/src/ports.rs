@@ -248,7 +248,7 @@ pub struct DatedInstrument {
     /// The instrument record.
     pub instrument: Instrument,
     /// Exchange single-order freeze quantity in force for this record.
-    pub freeze_qty: f64,
+    pub freeze_qty: Quantity,
     /// Date this record took effect.
     pub effective_from: NaiveDate,
     /// Date this record stopped being in force, or `None` if still current.

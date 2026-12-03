@@ -27,7 +27,7 @@ use chrono::NaiveDate;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
-use tantra_core::{Currency, Exchange, InstrumentId, InstrumentKind, OptionType};
+use tantra_core::{Currency, Exchange, InstrumentId, InstrumentKind, OptionType, Quantity};
 use thiserror::Error;
 
 use crate::lakehouse::{PRICE_PRECISION, PRICE_SCALE};
@@ -241,6 +241,19 @@ impl CatalogInstrumentMaster {
     }
 
     /// Every in-force, non-expired record on `as_of`, in instrument-id order.
+    /// Exact single-order freeze quantities in force on `as_of`, skipping zero quantities.
+    pub async fn freeze_limits(
+        &self,
+        as_of: NaiveDate,
+    ) -> PortResult<Vec<(InstrumentId, Quantity)>> {
+        let records = self.snapshot(as_of).await?;
+        Ok(records
+            .into_iter()
+            .filter(|dated| dated.freeze_qty.is_positive())
+            .map(|dated| (dated.instrument.id().clone(), dated.freeze_qty))
+            .collect())
+    }
+
     fn in_force(&self, as_of: NaiveDate) -> Vec<DatedInstrument> {
         let mut merged: BTreeMap<&InstrumentId, &DatedInstrument> = BTreeMap::new();
         for (_, records) in self.snapshots.range(..=as_of) {
@@ -404,7 +417,11 @@ fn append_batch(
     let currencies = utf8("currency")?;
     let lot_sizes = number("lot_size")?;
     let tick_sizes = number("tick_size")?;
-    let freeze_qtys = number("freeze_qty")?;
+    let freeze_qtys = read_decimal_column(
+        column("freeze_qty")?.as_ref(),
+        "freeze_qty",
+        allow_legacy_float64,
+    )?;
     let expiries = utf8("expiry")?;
     let strikes = number("strike")?;
     let option_types = utf8("option_type")?;
@@ -446,6 +463,10 @@ fn append_batch(
         let lot_size = lot_sizes[row].ok_or(CatalogError::MissingColumn("lot_size"))?;
         let tick_size = tick_sizes[row].ok_or(CatalogError::MissingColumn("tick_size"))?;
         let freeze_qty = freeze_qtys[row].ok_or(CatalogError::MissingColumn("freeze_qty"))?;
+        let freeze_qty = Quantity::try_new(freeze_qty).map_err(|_| CatalogError::UnknownValue {
+            column: "freeze_qty",
+            value: freeze_qty.to_string(),
+        })?;
         let instrument = Instrument::new(
             InstrumentId::try_new(parse_exchange(exchanges.value(row))?, symbols.value(row))
                 .map_err(|_| CatalogError::UnknownValue {
@@ -478,6 +499,74 @@ fn append_batch(
             });
     }
     Ok(())
+}
+
+/// Reads a numeric column exactly as `Decimal` (no `f64` round-trip).
+///
+/// `Float64` is accepted only for the legacy migration loader and is converted with
+/// `Decimal::try_from` (shortest round-trip representation).
+fn read_decimal_column(
+    array: &dyn Array,
+    name: &'static str,
+    allow_legacy_float64: bool,
+) -> Result<Vec<Option<Decimal>>, CatalogError> {
+    let wrong_type = || CatalogError::WrongType {
+        name,
+        got: array.data_type().clone(),
+    };
+    let mut out = Vec::with_capacity(array.len());
+    match array.data_type() {
+        DataType::Decimal128(_, scale) => {
+            let arr = array
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .ok_or_else(wrong_type)?;
+            let scale_u32 = (*scale).max(0) as u32;
+            for i in 0..arr.len() {
+                if arr.is_null(i) {
+                    out.push(None);
+                } else {
+                    let dec = Decimal::try_from_i128_with_scale(arr.value(i), scale_u32)
+                        .map_err(|_| wrong_type())?;
+                    out.push(Some(dec));
+                }
+            }
+        }
+        dt if dt.is_integer() => {
+            let casted = cast(array, &DataType::Decimal128(PRICE_PRECISION, PRICE_SCALE))?;
+            let arr = casted
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .ok_or_else(wrong_type)?;
+            for i in 0..arr.len() {
+                if arr.is_null(i) {
+                    out.push(None);
+                } else {
+                    let dec = Decimal::try_from_i128_with_scale(arr.value(i), PRICE_SCALE as u32)
+                        .map_err(|_| wrong_type())?;
+                    out.push(Some(dec));
+                }
+            }
+        }
+        DataType::Float64 | DataType::Float32 if allow_legacy_float64 => {
+            let casted = cast(array, &DataType::Float64)?;
+            let arr = casted
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .ok_or_else(wrong_type)?;
+            for i in 0..arr.len() {
+                if arr.is_null(i) {
+                    out.push(None);
+                } else {
+                    out.push(Some(
+                        Decimal::try_from(arr.value(i)).map_err(|_| wrong_type())?,
+                    ));
+                }
+            }
+        }
+        _ => return Err(wrong_type()),
+    }
+    Ok(out)
 }
 
 fn read_numeric_column(
