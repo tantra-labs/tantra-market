@@ -8,6 +8,7 @@ pub mod economic_calendar_projection;
 pub mod filings_projection;
 pub mod fundamentals_projection;
 pub mod funds_ipos_projection;
+pub mod index_membership_projection;
 pub mod institutional_flows_projection;
 pub mod news_projection;
 pub mod parquet_source;
@@ -29,6 +30,10 @@ pub use economic_calendar_projection::{
     EconomicCalendarProjection, EconomicCalendarProjectionError, EconomicCalendarProjectionReader,
 };
 pub use filings_projection::{FilingProjection, FilingsProjectionError, FilingsProjectionReader};
+pub use index_membership_projection::{
+    IndexMembershipProjection, IndexMembershipProjectionError, IndexMembershipProjectionReader,
+    IndexUniverseSummary, canonical_index_id,
+};
 pub use institutional_flows_projection::{
     InstitutionalFlowProjection, InstitutionalFlowsProjectionError,
     InstitutionalFlowsProjectionReader,

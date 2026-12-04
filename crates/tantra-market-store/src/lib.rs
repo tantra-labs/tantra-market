@@ -69,6 +69,10 @@ pub use import::funds_ipos_projection::{
     FundsIposProjectionError, FundsIposProjectionReader, IpoProjection, IpoSubscriptionProjection,
     MutualFundMetaProjection, MutualFundNavProjection, MutualFundReturnProjection,
 };
+pub use import::index_membership_projection::{
+    IndexMembershipProjection, IndexMembershipProjectionError, IndexMembershipProjectionReader,
+    IndexUniverseSummary, canonical_index_id,
+};
 pub use import::institutional_flows_projection::{
     InstitutionalFlowProjection, InstitutionalFlowsProjectionError,
     InstitutionalFlowsProjectionReader,
