@@ -2,14 +2,16 @@
 //!
 //! Reference values are independent `f64` computations (see the crate's
 //! float-internal / Decimal-boundary note). Assertions use a 3–4 decimal
-//! tolerance because the internal standard-normal CDF is the classic
-//! Abramowitz & Stegun approximation (error < 7.5e-8).
+//! tolerance for hand-rounded textbook values; the internal normal CDF is the
+//! libm-accurate `tantra_core::analytics::special::norm_cdf` (~1e-15).
 
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use tantra_core::{OptionType, Price};
 use tantra_market_finance::parse_fno_symbol;
-use tantra_market_finance::pricing::{BlackScholesModel, PriceParams, PricingError, PricingModel};
+use tantra_market_finance::pricing::{
+    Black76Model, BlackScholesModel, PriceParams, PricingError, PricingModel,
+};
 
 fn d(s: &str) -> Decimal {
     s.parse().unwrap()
@@ -153,7 +155,7 @@ fn put_call_parity_holds() {
     let expected = d("100") - d("100") * d("0.9512294245");
     let actual = call.price - put.price;
     assert!(
-        (actual - expected).abs() < d("0.0005"),
+        (actual - expected).abs() < d("0.00001"),
         "parity violated: c − p = {actual}, expected ≈ {expected}"
     );
 }
@@ -345,4 +347,153 @@ fn from_fno_contract_rejects_futures_and_expired_contracts() {
         ),
         Err(PricingError::InvalidArgument(msg)) if msg.contains("already expired")
     ));
+}
+
+// ---------------------------------------------------------------------------
+// Exact normal CDF: parity is now tight
+// ---------------------------------------------------------------------------
+
+#[test]
+fn put_call_parity_is_tight_with_exact_cdf() {
+    let model = BlackScholesModel;
+    let c = model
+        .price(&params(
+            "100",
+            "100",
+            "1",
+            "0.05",
+            "0",
+            "0.2",
+            OptionType::Call,
+        ))
+        .unwrap();
+    let p = model
+        .price(&params(
+            "100",
+            "100",
+            "1",
+            "0.05",
+            "0",
+            "0.2",
+            OptionType::Put,
+        ))
+        .unwrap();
+    let expected = 100.0 * (1.0 - (-0.05f64).exp());
+    let actual: f64 = (c - p).to_string().parse().unwrap();
+    assert!((actual - expected).abs() < 2e-8, "{actual} vs {expected}");
+}
+
+// ---------------------------------------------------------------------------
+// Newton-Raphson implied volatility
+// ---------------------------------------------------------------------------
+
+#[test]
+fn implied_volatility_round_trips_across_vol_range() {
+    let model = BlackScholesModel;
+    for sigma in ["0.05", "0.2", "0.8", "2.0"] {
+        for ot in [OptionType::Call, OptionType::Put] {
+            let ps = params("100", "100", "1", "0.05", "0", sigma, ot);
+            let price = model.price(&ps).unwrap();
+            let iv = model.implied_volatility(&ps, price).unwrap();
+            assert!(
+                (iv - d(sigma)).abs() < d("0.00000001"),
+                "bs sigma {sigma} {ot:?}: got {iv}"
+            );
+        }
+    }
+}
+
+#[test]
+fn implied_volatility_below_intrinsic_is_not_converged() {
+    let ps = params("100", "50", "1", "0.05", "0", "0.2", OptionType::Call);
+    // Intrinsic (discounted) is ~52.44; 40 is unachievable.
+    assert_eq!(
+        BlackScholesModel
+            .implied_volatility(&ps, d("40"))
+            .unwrap_err(),
+        PricingError::NotConverged
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Black-76
+// ---------------------------------------------------------------------------
+
+fn b76(f: &str, k: &str, t: &str, r: &str, sigma: &str, ot: OptionType) -> PriceParams {
+    params(f, k, t, r, "0", sigma, ot)
+}
+
+#[test]
+fn black76_known_value_matches_formula() {
+    // F=100, K=100, T=1, r=0.05, σ=0.2: call = e^{-rT}·F·(2N(σ√T/2) − 1).
+    let sigma: f64 = 0.2;
+    let disc = (-0.05f64).exp();
+    let n = tantra_core::analytics::special::norm_cdf(sigma / 2.0);
+    let expected = disc * 100.0 * (2.0 * n - 1.0);
+    let call = Black76Model
+        .price(&b76("100", "100", "1", "0.05", "0.2", OptionType::Call))
+        .unwrap();
+    let got: f64 = call.to_string().parse().unwrap();
+    assert!((got - expected).abs() < 1e-7, "{got} vs {expected}");
+    assert_eq!(call.round_dp(4), d("7.5771"));
+}
+
+#[test]
+fn black76_put_call_parity() {
+    for k in ["90", "100", "115"] {
+        let c = Black76Model
+            .price(&b76("100", k, "0.75", "0.05", "0.25", OptionType::Call))
+            .unwrap();
+        let p = Black76Model
+            .price(&b76("100", k, "0.75", "0.05", "0.25", OptionType::Put))
+            .unwrap();
+        let expected = (-0.05f64 * 0.75).exp() * (100.0 - k.parse::<f64>().unwrap());
+        let actual: f64 = (c - p).to_string().parse().unwrap();
+        assert!(
+            (actual - expected).abs() < 2e-8,
+            "K={k}: {actual} vs {expected}"
+        );
+    }
+}
+
+#[test]
+fn black76_greeks_are_sane() {
+    let call = Black76Model
+        .greeks(&b76("100", "100", "1", "0.05", "0.2", OptionType::Call))
+        .unwrap();
+    let put = Black76Model
+        .greeks(&b76("100", "100", "1", "0.05", "0.2", OptionType::Put))
+        .unwrap();
+    let disc = d("0.951229424");
+    assert!(call.delta > d("0") && call.delta < disc);
+    assert!(put.delta < d("0") && put.delta > -disc);
+    assert!(call.gamma > d("0") && call.vega > d("0"));
+    assert_eq!(call.gamma, put.gamma);
+    assert_eq!(call.vega, put.vega);
+    // delta_c - delta_p = e^{-rT}
+    assert!((call.delta - put.delta - disc).abs() < d("0.000001"));
+}
+
+#[test]
+fn black76_implied_volatility_round_trips() {
+    for sigma in ["0.05", "0.2", "0.8", "2.0"] {
+        for ot in [OptionType::Call, OptionType::Put] {
+            let ps = b76("100", "100", "1", "0.05", sigma, ot);
+            let price = Black76Model.price(&ps).unwrap();
+            let iv = Black76Model.implied_volatility(&ps, price).unwrap();
+            assert!(
+                (iv - d(sigma)).abs() < d("0.00000001"),
+                "b76 sigma {sigma} {ot:?}: got {iv}"
+            );
+        }
+    }
+}
+
+#[test]
+fn black76_implied_volatility_below_intrinsic_is_not_converged() {
+    let ps = b76("100", "50", "1", "0.05", "0.2", OptionType::Call);
+    assert_eq!(
+        Black76Model.implied_volatility(&ps, d("40")).unwrap_err(),
+        PricingError::NotConverged
+    );
 }

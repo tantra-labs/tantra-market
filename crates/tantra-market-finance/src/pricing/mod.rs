@@ -3,7 +3,7 @@
 //! # व्यापार・मूल्यन tantra-market-finance::pricing
 //!
 //! Derivatives pricing for the Tantra market-data subsystem: the
-//! [`PricingModel`] trait and an initial [`BlackScholesModel`] implementation,
+//! [`PricingModel`] trait with [`BlackScholesModel`] and [`Black76Model`],
 //! with all five classic Greeks surfaced as exact `Decimal` values at the API
 //! boundary.
 //!
@@ -47,6 +47,7 @@ use crate::FnoContract;
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
+use tantra_core::analytics::special::norm_cdf;
 use tantra_core::{OptionType, Price};
 use thiserror::Error;
 
@@ -231,23 +232,6 @@ impl BlackScholesModel {
     }
 }
 
-/// `f64` standard normal CDF (Abramowitz & Stegun 26.2.17; error < 7.5e-8).
-fn norm_cdf(x: f64) -> f64 {
-    const B1: f64 = 0.319_381_530;
-    const B2: f64 = -0.356_563_782;
-    const B3: f64 = 1.781_477_937;
-    const B4: f64 = -1.821_255_978;
-    const B5: f64 = 1.330_274_429;
-    const P: f64 = 0.231_641_9;
-    if x >= 0.0 {
-        let t = 1.0 / (1.0 + P * x);
-        let poly = t * (B1 + t * (B2 + t * (B3 + t * (B4 + t * B5))));
-        1.0 - norm_pdf(x) * poly
-    } else {
-        1.0 - norm_cdf(-x)
-    }
-}
-
 /// `f64` standard normal PDF.
 fn norm_pdf(x: f64) -> f64 {
     (-0.5 * x * x).exp() / (2.0 * PI).sqrt()
@@ -373,26 +357,148 @@ impl PricingModel for BlackScholesModel {
             ));
         }
 
-        // Bisection over volatility: price is monotone increasing in σ.
-        let mut lo = 1e-4;
-        let mut hi = 5.0;
-        let price_lo = bs_price_f64(s, k, t, r, q, lo, is_call);
-        let price_hi = bs_price_f64(s, k, t, r, q, hi, is_call);
-        if target < price_lo || target > price_hi {
-            return Err(PricingError::NotConverged);
+        solve_iv(
+            target,
+            |sig| bs_price_f64(s, k, t, r, q, sig, is_call),
+            |sig| {
+                let (d1, _) = bs_d1_d2(s, k, t, r, q, sig);
+                s * (-q * t).exp() * norm_pdf(d1) * t.sqrt()
+            },
+        )
+        .and_then(to_decimal)
+    }
+}
+
+/// Safeguarded Newton-Raphson implied-volatility solver (internal `f64`).
+///
+/// Newton steps on vega, falling back to bisection whenever a step leaves the
+/// current `[lo, hi]` bracket or vega vanishes. Converges on `|price − target|
+/// < 1e-10` within 100 iterations; targets outside the price range over
+/// `σ ∈ [1e-4, 5]` yield [`PricingError::NotConverged`].
+fn solve_iv(
+    target: f64,
+    price: impl Fn(f64) -> f64,
+    vega: impl Fn(f64) -> f64,
+) -> Result<f64, PricingError> {
+    let mut lo = 1e-4;
+    let mut hi = 5.0;
+    if target < price(lo) || target > price(hi) {
+        return Err(PricingError::NotConverged);
+    }
+    let mut x = 0.3;
+    for _ in 0..100 {
+        let diff = price(x) - target;
+        if diff.abs() < 1e-10 {
+            return Ok(x);
         }
-        for _ in 0..200 {
-            let mid = 0.5 * (lo + hi);
-            let price = bs_price_f64(s, k, t, r, q, mid, is_call);
-            if (price - target).abs() < 1e-9 {
-                return to_decimal(mid);
-            }
-            if price < target {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
+        if diff < 0.0 {
+            lo = x;
+        } else {
+            hi = x;
         }
-        Err(PricingError::NotConverged)
+        let v = vega(x);
+        let step = if v > 1e-12 { x - diff / v } else { f64::NAN };
+        x = if step > lo && step < hi {
+            step
+        } else {
+            0.5 * (lo + hi)
+        };
+    }
+    Err(PricingError::NotConverged)
+}
+
+/// Pure `f64` Black-76 price (`f` is the forward/futures price).
+fn b76_price_f64(f: f64, k: f64, t: f64, r: f64, sigma: f64, is_call: bool) -> f64 {
+    let (d1, d2) = b76_d1_d2(f, k, t, sigma);
+    let df = (-r * t).exp();
+    if is_call {
+        df * (f * norm_cdf(d1) - k * norm_cdf(d2))
+    } else {
+        df * (k * norm_cdf(-d2) - f * norm_cdf(-d1))
+    }
+}
+
+/// `d1 = (ln(F/K) + σ²T/2) / (σ√T)`, `d2 = d1 − σ√T`.
+fn b76_d1_d2(f: f64, k: f64, t: f64, sigma: f64) -> (f64, f64) {
+    let sd = sigma * t.sqrt();
+    let d1 = ((f / k).ln() + 0.5 * sigma * sigma * t) / sd;
+    (d1, d1 - sd)
+}
+
+/// Black-76 pricing for options on futures/forwards (e.g. index options).
+///
+/// Reuses [`PriceParams`]: `spot` is interpreted as the **forward/futures
+/// price `F`**, and `dividend_yield` is **ignored** (carry is already in `F`;
+/// callers should pass zero). Discounting is `e^{-rT}`. `f64` internally,
+/// `Decimal` (8 dp) at the boundary, like [`BlackScholesModel`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Black76Model;
+
+impl PricingModel for Black76Model {
+    fn price(&self, params: &PriceParams) -> Result<Decimal, PricingError> {
+        let i = BlackScholesModel.f64_inputs(params)?;
+        to_decimal(b76_price_f64(
+            i.spot, i.strike, i.time, i.rate, i.vol, i.is_call,
+        ))
+    }
+
+    fn greeks(&self, params: &PriceParams) -> Result<Greeks, PricingError> {
+        let F64Inputs {
+            spot: f,
+            strike: k,
+            time: t,
+            rate: r,
+            vol: sigma,
+            is_call,
+            ..
+        } = BlackScholesModel.f64_inputs(params)?;
+        let (d1, _) = b76_d1_d2(f, k, t, sigma);
+        let sqrt_t = t.sqrt();
+        let df = (-r * t).exp();
+        let pdf_d1 = norm_pdf(d1);
+        let price = b76_price_f64(f, k, t, r, sigma, is_call);
+        let delta = if is_call {
+            df * norm_cdf(d1)
+        } else {
+            df * (norm_cdf(d1) - 1.0)
+        };
+        let gamma = df * pdf_d1 / (f * sigma * sqrt_t);
+        let vega = df * f * pdf_d1 * sqrt_t;
+        // θ = −∂price/∂T = r·price − e^{-rT}·F·φ(d1)·σ / (2√T)
+        let theta = r * price - df * f * pdf_d1 * sigma / (2.0 * sqrt_t);
+        // ∂price/∂r with F held fixed.
+        let rho = -t * price;
+        Ok(Greeks {
+            price: to_decimal(price)?,
+            delta: to_decimal(delta)?,
+            gamma: to_decimal(gamma)?,
+            theta: to_decimal(theta)?,
+            vega: to_decimal(vega)?,
+            rho: to_decimal(rho)?,
+        })
+    }
+
+    fn implied_volatility(
+        &self,
+        params: &PriceParams,
+        target_price: Decimal,
+    ) -> Result<Decimal, PricingError> {
+        let i = BlackScholesModel.f64_inputs(params)?;
+        let target = f64(target_price, "target_price")?;
+        if target <= 0.0 {
+            return Err(PricingError::InvalidArgument(
+                "target_price must be strictly positive".into(),
+            ));
+        }
+        let (f, k, t, r, is_call) = (i.spot, i.strike, i.time, i.rate, i.is_call);
+        solve_iv(
+            target,
+            |sig| b76_price_f64(f, k, t, r, sig, is_call),
+            |sig| {
+                let (d1, _) = b76_d1_d2(f, k, t, sig);
+                (-r * t).exp() * f * norm_pdf(d1) * t.sqrt()
+            },
+        )
+        .and_then(to_decimal)
     }
 }
