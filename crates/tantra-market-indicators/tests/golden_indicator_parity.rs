@@ -6,7 +6,7 @@
 
 use rust_decimal::Decimal;
 use std::str::FromStr;
-use tantra_market_indicators::{BollingerBands, Ema, Indicator, Rsi, Sma};
+use tantra_market_indicators::{BollingerBands, Ema, EmaSeed, Indicator, Rsi, Sma};
 
 fn dec(v: &serde_json::Value) -> Decimal {
     Decimal::from_str(v.as_str().expect("string")).expect("decimal")
@@ -62,9 +62,8 @@ fn sma_matches_python_golden() {
 }
 
 #[test]
-#[ignore = "diverges: Rust EMA SMA-seeded vs tantra_library first-value seed; root gap 0016"]
 fn ema_matches_python_golden() {
-    scalar_parity("EMA", Ema::new);
+    scalar_parity("EMA", |p| Ema::with_seed(p, EmaSeed::First));
 }
 
 #[test]

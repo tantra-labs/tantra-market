@@ -8,10 +8,14 @@ use crate::sma::Sma;
 
 /// An exponential moving average, computed in `Decimal`.
 ///
-/// Seeded with the SMA of the first `period` inputs, then smoothed using
-/// `alpha = 2 / (period + 1)`. This is the standard formulation used by most
-/// charting platforms; it converges to the same values as the recursive
-/// form once the seed effect decays.
+/// By default ([`EmaSeed::Sma`]) seeded with the SMA of the first `period`
+/// inputs, then smoothed using `alpha = 2 / (period + 1)`. This is the
+/// standard formulation used by most charting platforms; it converges to the
+/// same values as the recursive form once the seed effect decays.
+///
+/// With [`EmaSeed::First`] (see [`Ema::with_seed`]) the first input becomes the
+/// value immediately and the recursion starts from the second input; this
+/// matches the Python `tantra_library` EMA.
 ///
 /// ```
 /// use rust_decimal::Decimal;
@@ -29,21 +33,42 @@ pub struct Ema {
     period: usize,
     alpha: Decimal,
     seed: Sma,
+    seed_mode: EmaSeed,
     prev: Option<Decimal>,
 }
 
+/// How an [`Ema`] initialises its first value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum EmaSeed {
+    /// Seed with the SMA of the first `period` inputs (no output before that).
+    #[default]
+    Sma,
+    /// Use the first input as the value immediately (emits from the first row).
+    First,
+}
+
 impl Ema {
-    /// Creates an EMA over `period` samples.
+    /// Creates an EMA over `period` samples, SMA-seeded.
     ///
     /// # Panics
     ///
     /// Panics if `period` is zero.
     pub fn new(period: usize) -> Self {
+        Self::with_seed(period, EmaSeed::Sma)
+    }
+
+    /// Creates an EMA over `period` samples with an explicit seed mode.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `period` is zero.
+    pub fn with_seed(period: usize, seed: EmaSeed) -> Self {
         assert!(period > 0, "EMA period must be positive");
         Self {
             period,
             alpha: Decimal::TWO / (Decimal::from(period) + Decimal::ONE),
             seed: Sma::new(period),
+            seed_mode: seed,
             prev: None,
         }
     }
@@ -72,6 +97,9 @@ impl Indicator for Ema {
             let next = self.alpha * input + (Decimal::ONE - self.alpha) * prev;
             self.prev = Some(next);
             Some(next)
+        } else if self.seed_mode == EmaSeed::First {
+            self.prev = Some(input);
+            Some(input)
         } else if let Some(seed) = self.seed.update(input) {
             self.prev = Some(seed);
             Some(seed)

@@ -3,7 +3,7 @@
 mod common;
 use common::feed;
 use rust_decimal_macros::dec;
-use tantra_market_indicators::{Ema, Indicator};
+use tantra_market_indicators::{Ema, EmaSeed, Indicator};
 
 #[test]
 #[should_panic(expected = "EMA period must be positive")]
@@ -30,4 +30,34 @@ fn reset_requires_a_fresh_seed() {
     e.reset();
     assert_eq!(e.value(), None);
     assert_eq!(feed(&mut e, &[dec!(10), dec!(20)]), [None, Some(dec!(15))]);
+}
+
+#[test]
+fn first_seed_emits_first_input_then_recurses() {
+    // Period 3 -> alpha = 0.5.
+    let mut e = Ema::with_seed(3, EmaSeed::First);
+    assert_eq!(
+        feed(&mut e, &[dec!(1), dec!(2), dec!(3)]),
+        [Some(dec!(1)), Some(dec!(1.5)), Some(dec!(2.25))]
+    );
+    assert_eq!(e.value(), Some(dec!(2.25)));
+}
+
+#[test]
+fn first_seed_reset_restarts_from_next_input() {
+    let mut e = Ema::with_seed(3, EmaSeed::First);
+    feed(&mut e, &[dec!(1), dec!(2)]);
+    e.reset();
+    assert_eq!(e.value(), None);
+    assert_eq!(feed(&mut e, &[dec!(10)]), [Some(dec!(10))]);
+}
+
+#[test]
+fn default_new_is_still_sma_seeded() {
+    assert_eq!(EmaSeed::default(), EmaSeed::Sma);
+    let mut e = Ema::new(3);
+    assert_eq!(
+        feed(&mut e, &[dec!(1), dec!(2), dec!(3)]),
+        [None, None, Some(dec!(2))]
+    );
 }

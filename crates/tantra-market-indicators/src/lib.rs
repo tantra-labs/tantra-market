@@ -82,7 +82,7 @@ pub use cpr::Cpr;
 pub use donchian::{Donchian, DonchianValue};
 pub use elder_ray::{ElderRay, ElderRayValue};
 pub use elephant_zones::{ElephantMode, ElephantZones, ElephantZonesValue};
-pub use ema::Ema;
+pub use ema::{Ema, EmaSeed};
 pub use fisher_transform::FisherTransform;
 pub use gamma_profile::{GammaInput, GammaProfile, GammaProfileValue, StrikeGammaInput};
 pub use hull_ma::HullMa;
