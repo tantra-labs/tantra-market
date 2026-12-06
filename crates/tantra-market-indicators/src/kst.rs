@@ -1,82 +1,99 @@
-//! Know Sure Thing (KST) — Martin Pring.
+//! Know Sure Thing (KST) — Martin Pring, TradingView semantics.
 
 use std::collections::VecDeque;
 
 use rust_decimal::Decimal;
-use rust_decimal::prelude::ToPrimitive;
 
-use crate::indicator::Indicator;
+use crate::indicator::{Indicator, ParamError};
 
-/// One ROC -> SMA pipeline (a smoothed rate of change, "RCMA").
+/// A running simple moving average over the last `period` values.
+#[derive(Clone, Debug)]
+struct SmaWindow {
+    period: usize,
+    buf: VecDeque<Decimal>,
+}
+
+impl SmaWindow {
+    fn new(period: usize) -> Self {
+        Self {
+            period,
+            buf: VecDeque::with_capacity(period + 1),
+        }
+    }
+
+    fn update(&mut self, x: Decimal) -> Option<Decimal> {
+        self.buf.push_back(x);
+        if self.buf.len() > self.period {
+            self.buf.pop_front();
+        }
+        (self.buf.len() == self.period)
+            .then(|| self.buf.iter().copied().sum::<Decimal>() / Decimal::from(self.period))
+    }
+
+    fn reset(&mut self) {
+        self.buf.clear();
+    }
+}
+
+/// One ROC -> SMA pipeline (a smoothed rate of change).
 #[derive(Clone, Debug)]
 struct RocSmaPipeline {
     roc_period: usize,
-    sma_period: usize,
     prices: VecDeque<Decimal>,
-    rocs: VecDeque<Decimal>,
+    sma: SmaWindow,
 }
 
 impl RocSmaPipeline {
     fn new(roc_period: usize, sma_period: usize) -> Self {
         Self {
             roc_period,
-            sma_period,
             prices: VecDeque::with_capacity(roc_period + 1),
-            rocs: VecDeque::with_capacity(sma_period),
+            sma: SmaWindow::new(sma_period),
         }
     }
 
-    /// Feeds one close and returns the current RCMA once enough history has
-    /// accumulated (a zero price `roc_period` bars ago yields no ROC).
+    /// Percent ROC against the close `roc_period` bars ago (a zero base yields no ROC), then SMA.
     fn update(&mut self, price: Decimal) -> Option<Decimal> {
         self.prices.push_back(price);
         if self.prices.len() > self.roc_period + 1 {
             self.prices.pop_front();
         }
-        if self.prices.len() == self.roc_period + 1 {
-            let oldest = self.prices.front().copied().unwrap_or(Decimal::ZERO);
-            if !oldest.is_zero() {
-                let roc = (price - oldest) / oldest * Decimal::ONE_HUNDRED;
-                self.rocs.push_back(roc);
-                if self.rocs.len() > self.sma_period {
-                    self.rocs.pop_front();
-                }
-            }
+        if self.prices.len() != self.roc_period + 1 {
+            return None;
         }
-        if self.rocs.len() == self.sma_period {
-            Some(self.rocs.iter().copied().sum::<Decimal>() / Decimal::from(self.sma_period))
-        } else {
-            None
+        let oldest = self.prices.front().copied()?;
+        if oldest.is_zero() {
+            return None;
         }
+        let roc = (price - oldest) / oldest * Decimal::ONE_HUNDRED;
+        self.sma.update(roc)
     }
 
     fn reset(&mut self) {
         self.prices.clear();
-        self.rocs.clear();
+        self.sma.reset();
     }
 }
 
-/// Know Sure Thing (KST), computed in `Decimal`.
+/// A KST reading: the weighted sum of smoothed rates of change and its SMA signal line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KstValue {
+    /// `1*S1 + 2*S2 + 3*S3 + 4*S4`.
+    pub kst: Decimal,
+    /// SMA of `kst` over the signal period.
+    pub signal: Decimal,
+}
+
+/// Know Sure Thing (KST), computed in `Decimal` with TradingView / wheel semantics.
 ///
-/// `KST = RCMA1 + 2·RCMA2 + 3·RCMA3 + 4·RCMA4` with Pring's standard pipeline:
-///
-/// | leg | ROC period | smoothing |
-/// |-----|-----------|-----------|
-/// | 1   | 10        | SMA 10    |
-/// | 2   | 15        | SMA 10    |
-/// | 3   | 20        | SMA 10    |
-/// | 4   | 30        | SMA 15    |
-///
-/// The first value appears after `30 + 15 = 45` closes: the ROC(30) leg needs
-/// 31 closes for its first rate of change, and its SMA(15) then needs 15 of
-/// them.
+/// Four legs `Sma(Roc(roc_i), sma_i)` combine as `kst = 1*s1 + 2*s2 + 3*s3 + 4*s4`; the signal
+/// line is `Sma(kst, signal)`. A reading exists once the signal line exists
+/// (defaults 10/15/20/30, 10/10/10/15, 9: the 53rd close).
 #[derive(Clone, Debug)]
 pub struct Kst {
-    p1: RocSmaPipeline,
-    p2: RocSmaPipeline,
-    p3: RocSmaPipeline,
-    p4: RocSmaPipeline,
-    last: Option<Decimal>,
+    legs: [RocSmaPipeline; 4],
+    signal: SmaWindow,
+    last: Option<KstValue>,
 }
 
 impl Default for Kst {
@@ -86,25 +103,62 @@ impl Default for Kst {
 }
 
 impl Kst {
-    /// Creates a KST with Pring's standard 10/15/20/30 ROC and 10/10/10/15
-    /// smoothing periods.
+    /// Creates a KST with the standard 10/15/20/30 ROC, 10/10/10/15 SMA and 9 signal periods.
     pub fn new() -> Self {
         Self {
-            p1: RocSmaPipeline::new(10, 10),
-            p2: RocSmaPipeline::new(15, 10),
-            p3: RocSmaPipeline::new(20, 10),
-            p4: RocSmaPipeline::new(30, 15),
+            legs: [
+                RocSmaPipeline::new(10, 10),
+                RocSmaPipeline::new(15, 10),
+                RocSmaPipeline::new(20, 10),
+                RocSmaPipeline::new(30, 15),
+            ],
+            signal: SmaWindow::new(9),
             last: None,
         }
     }
 
-    /// `f64` presentation shim over [`Indicator::update`].
+    /// Creates a KST with explicit periods.
     ///
-    /// For chart presentation surfaces only; financial math must use the `Decimal` input.
-    /// Non-finite inputs return `None` without mutating state.
-    pub fn update_f64(&mut self, price: f64) -> Option<f64> {
-        let p = Decimal::try_from(price).ok()?;
-        self.update(p).and_then(|v| v.to_f64())
+    /// # Errors
+    ///
+    /// [`ParamError`] if any period is zero.
+    pub fn with_periods(
+        roc: [usize; 4],
+        sma: [usize; 4],
+        signal: usize,
+    ) -> Result<Self, ParamError> {
+        if roc.iter().chain(sma.iter()).any(|p| *p == 0) || signal == 0 {
+            return Err(ParamError("KST periods must be >= 1"));
+        }
+        Ok(Self {
+            legs: [
+                RocSmaPipeline::new(roc[0], sma[0]),
+                RocSmaPipeline::new(roc[1], sma[1]),
+                RocSmaPipeline::new(roc[2], sma[2]),
+                RocSmaPipeline::new(roc[3], sma[3]),
+            ],
+            signal: SmaWindow::new(signal),
+            last: None,
+        })
+    }
+
+    /// Feeds one close and returns the KST and signal once both exist.
+    pub fn update_kst(&mut self, close: Decimal) -> Option<KstValue> {
+        // Every leg must see every close regardless of readiness.
+        let parts = self.legs.each_mut().map(|leg| leg.update(close));
+        let [Some(r1), Some(r2), Some(r3), Some(r4)] = parts else {
+            return None;
+        };
+        let kst = r1 + Decimal::TWO * r2 + Decimal::from(3) * r3 + Decimal::from(4) * r4;
+        let signal = self.signal.update(kst)?;
+        let v = KstValue { kst, signal };
+        self.last = Some(v);
+        Some(v)
+    }
+
+    /// The latest full reading.
+    pub fn last_value(&self) -> Option<KstValue> {
+        self.last
     }
 }
 
@@ -112,27 +166,20 @@ impl Indicator for Kst {
     type Input<'a> = Decimal;
     type Output = Decimal;
 
+    /// Returns the KST line (not the signal) once the signal line exists.
     fn update(&mut self, price: Decimal) -> Option<Decimal> {
-        // Every pipeline must see every close regardless of readiness.
-        let rcma1 = self.p1.update(price);
-        let rcma2 = self.p2.update(price);
-        let rcma3 = self.p3.update(price);
-        let rcma4 = self.p4.update(price);
-        let (r1, r2, r3, r4) = (rcma1?, rcma2?, rcma3?, rcma4?);
-        let v = r1 + Decimal::TWO * r2 + Decimal::from(3) * r3 + Decimal::from(4) * r4;
-        self.last = Some(v);
-        Some(v)
+        self.update_kst(price).map(|v| v.kst)
     }
 
     fn value(&self) -> Option<Decimal> {
-        self.last
+        self.last.map(|v| v.kst)
     }
 
     fn reset(&mut self) {
-        self.p1.reset();
-        self.p2.reset();
-        self.p3.reset();
-        self.p4.reset();
+        for leg in &mut self.legs {
+            leg.reset();
+        }
+        self.signal.reset();
         self.last = None;
     }
 }

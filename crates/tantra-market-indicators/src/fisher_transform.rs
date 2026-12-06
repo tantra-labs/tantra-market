@@ -1,43 +1,67 @@
-//! Fisher Transform (Ehlers).
+//! Fisher Transform (Ehlers), TradingView semantics.
 
 use std::collections::VecDeque;
 
-use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, MathematicalOps};
 
-use crate::indicator::Indicator;
+use crate::indicator::{Indicator, ParamError};
+
+/// A Fisher Transform reading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FisherValue {
+    /// The Fisher line.
+    pub fisher: Decimal,
+    /// The trigger line: the previous bar's Fisher value.
+    pub trigger: Decimal,
+}
 
 /// Fisher Transform (John Ehlers), computed in `Decimal`.
 ///
-/// Maps price into an approximately Gaussian (normal) series via
-/// `0.5 * ln((1 + raw) / (1 − raw))`, where `raw` is the most recent price
-/// rescaled into `[−1, 1]` against the `period`-bar range and exponentially
-/// smoothed (`0.66` weight on the new reading, `0.67` on the previous raw
-/// value, the classic 1/3–2/3 smoothing convention). The first value appears
-/// after `period` inputs.
-///
-/// The output is largely cycle-free for trending data and is traditionally
-/// used for divergences and extreme-zone (overbought/oversold) signals.
+/// `hl2 = (high + low) / 2` is pushed into a `length` window; once full,
+/// `v = 0.66 * ((hl2 - lo) / max(hi - lo, 0.001) - 0.5) + 0.67 * v_prev`, clamped to
+/// `+/-0.999` beyond `+/-0.99`, and `fisher = 0.5 * ln((1 + v) / (1 - v)) + 0.5 * fisher_prev`.
+/// The trigger is the previous Fisher value. `ln` is the `rust_decimal` series (golden parity
+/// within 1e-12 absolute).
 #[derive(Clone, Debug)]
 pub struct FisherTransform {
     period: usize,
-    buf: VecDeque<Decimal>,
-    prev_raw: Decimal,
-    last: Option<Decimal>,
+    window: VecDeque<Decimal>,
+    prev_v: Decimal,
+    prev_fish: Decimal,
+    last: Option<FisherValue>,
 }
 
 impl FisherTransform {
+    /// Creates a Fisher Transform over `length` bars.
+    ///
+    /// # Errors
+    ///
+    /// [`ParamError`] if `length` is zero.
+    pub fn try_new(length: usize) -> Result<Self, ParamError> {
+        if length == 0 {
+            return Err(ParamError("Fisher period must be positive"));
+        }
+        Ok(Self {
+            period: length,
+            window: VecDeque::with_capacity(length + 1),
+            prev_v: Decimal::ZERO,
+            prev_fish: Decimal::ZERO,
+            last: None,
+        })
+    }
+
     /// Creates a Fisher Transform over `period` samples.
     ///
     /// # Panics
     ///
-    /// Panics if `period` is zero.
+    /// Panics if `period` is zero (use [`FisherTransform::try_new`] to handle it).
     pub fn new(period: usize) -> Self {
         assert!(period > 0, "Fisher period must be positive");
         Self {
             period,
-            buf: VecDeque::with_capacity(period),
-            prev_raw: Decimal::ZERO,
+            window: VecDeque::with_capacity(period + 1),
+            prev_v: Decimal::ZERO,
+            prev_fish: Decimal::ZERO,
             last: None,
         }
     }
@@ -47,13 +71,41 @@ impl FisherTransform {
         self.period
     }
 
-    /// `f64` presentation shim over [`Indicator::update`].
-    ///
-    /// For chart presentation surfaces only; financial math must use the `Decimal` input.
-    /// Non-finite inputs return `None` without mutating state.
-    pub fn update_f64(&mut self, price: f64) -> Option<f64> {
-        let p = Decimal::try_from(price).ok()?;
-        self.update(p).and_then(|v| v.to_f64())
+    /// Feeds one bar's high/low and returns the Fisher and trigger lines once the window is full.
+    pub fn update_hl(&mut self, high: Decimal, low: Decimal) -> Option<FisherValue> {
+        let hl2 = (high + low) / Decimal::TWO;
+        self.window.push_back(hl2);
+        if self.window.len() > self.period {
+            self.window.pop_front();
+        }
+        if self.window.len() < self.period {
+            return None;
+        }
+        let hi = self.window.iter().copied().max()?;
+        let lo = self.window.iter().copied().min()?;
+        let range = (hi - lo).max(Decimal::new(1, 3));
+        let mut v = Decimal::new(66, 2) * ((hl2 - lo) / range - Decimal::new(5, 1))
+            + Decimal::new(67, 2) * self.prev_v;
+        if v > Decimal::new(99, 2) {
+            v = Decimal::new(999, 3);
+        } else if v < Decimal::new(-99, 2) {
+            v = Decimal::new(-999, 3);
+        }
+        let ln = ((Decimal::ONE + v) / (Decimal::ONE - v)).checked_ln()?;
+        let fisher = Decimal::new(5, 1) * ln + Decimal::new(5, 1) * self.prev_fish;
+        let value = FisherValue {
+            fisher,
+            trigger: self.prev_fish,
+        };
+        self.prev_v = v;
+        self.prev_fish = fisher;
+        self.last = Some(value);
+        Some(value)
+    }
+
+    /// The latest full reading.
+    pub fn last_value(&self) -> Option<FisherValue> {
+        self.last
     }
 }
 
@@ -61,40 +113,19 @@ impl Indicator for FisherTransform {
     type Input<'a> = Decimal;
     type Output = Decimal;
 
+    /// Feeds a single price as both high and low (`hl2 = price`); returns the Fisher line.
     fn update(&mut self, price: Decimal) -> Option<Decimal> {
-        self.buf.push_back(price);
-        if self.buf.len() > self.period {
-            self.buf.pop_front();
-        }
-        if self.buf.len() < self.period {
-            return None;
-        }
-
-        let min = self.buf.iter().copied().min().unwrap_or(price);
-        let max = self.buf.iter().copied().max().unwrap_or(price);
-
-        let raw = if max > min {
-            let scaled = Decimal::TWO * (price - min) / (max - min) - Decimal::ONE;
-            let raw = Decimal::new(66, 2) * scaled + Decimal::new(67, 2) * self.prev_raw;
-            raw.clamp(Decimal::new(-999, 3), Decimal::new(999, 3))
-        } else {
-            self.prev_raw
-        };
-        self.prev_raw = raw;
-
-        let ratio = (Decimal::ONE + raw) / (Decimal::ONE - raw);
-        let v = Decimal::new(5, 1) * ratio.checked_ln().unwrap_or(Decimal::ZERO);
-        self.last = Some(v);
-        Some(v)
+        self.update_hl(price, price).map(|v| v.fisher)
     }
 
     fn value(&self) -> Option<Decimal> {
-        self.last
+        self.last.map(|v| v.fisher)
     }
 
     fn reset(&mut self) {
-        self.buf.clear();
-        self.prev_raw = Decimal::ZERO;
+        self.window.clear();
+        self.prev_v = Decimal::ZERO;
+        self.prev_fish = Decimal::ZERO;
         self.last = None;
     }
 }

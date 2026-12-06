@@ -18,8 +18,9 @@ use tantra_market_indicators::{
 };
 
 use tantra_market_indicators::{
-    Alma, ChoppinessIndex, Correlation, FibonacciRetracement, HistoricalVolatility, HurstExponent,
-    KlingerOscillator, LinearRegression, Mfi, VolatilityStop, WilliamsFractals,
+    Alma, ChoppinessIndex, Correlation, FibonacciRetracement, FisherTransform,
+    HistoricalVolatility, HurstExponent, KlingerOscillator, Kst, LinearRegression, Mfi,
+    VolatilityStop, Vwap, WilliamsFractals,
 };
 
 /// Parses a Python `Decimal` string. Python keeps 28 significant digits, so a fraction can carry
@@ -1191,4 +1192,72 @@ fn mfi_matches_python_golden() {
         },
         |v| vec![dec(v)],
     );
+}
+
+// ---- Batch 6 (root gap 0016): KST / Fisher Transform / session VWAP ----
+
+#[test]
+fn kst_matches_python_golden() {
+    let arr = |p: &serde_json::Value, k: &str| -> [usize; 4] {
+        let a = p[k].as_array().expect("array");
+        [0, 1, 2, 3].map(|i| a[i].as_u64().expect("period") as usize)
+    };
+    replay4(
+        "KST",
+        None,
+        |p| Kst::with_periods(arr(p, "roc"), arr(p, "sma"), p_usize(p, "signal")).expect("kst"),
+        |i, c, _, _, _| i.update_kst(c).map(|k| vec![k.kst, k.signal]),
+        |v| keys(v, &["kst", "signal"]),
+    );
+}
+
+#[test]
+fn fisher_transform_matches_python_golden() {
+    replay4(
+        "FisherTransform",
+        b4_tol(),
+        |p| FisherTransform::try_new(p_usize(p, "length")).expect("fisher"),
+        |i, _, b, _, _| {
+            i.update_hl(dec(&b[1]), dec(&b[2]))
+                .map(|f| vec![f.fisher, f.trigger])
+        },
+        |v| keys(v, &["fisher", "trigger"]),
+    );
+}
+
+#[test]
+fn vwap_matches_python_golden() {
+    // Timestamps are read per case row; the sqrt band is compared within the declared tolerance.
+    let doc = doc();
+    let tol = Decimal::from_str(B4_TOL).expect("tolerance");
+    let mut n = 0;
+    for c in doc["cases"].as_array().expect("cases") {
+        if c["indicator"] != "VWAP" {
+            continue;
+        }
+        n += 1;
+        let name = c["case"].as_str().expect("case");
+        let mut ind = Vwap::with_band_mult(dec(&c["params"]["band_mult"])).expect("vwap");
+        let bars = c["bars"].as_array().expect("bars");
+        let vols = c["volumes"].as_array().expect("volumes");
+        let tss = c["timestamps"].as_array().expect("timestamps");
+        let values = c["values"].as_array().expect("values");
+        assert_eq!(bars.len(), values.len(), "VWAP {name} length");
+        for (i, v) in values.iter().enumerate() {
+            let b = bars[i].as_array().expect("row");
+            let got = ind.update_hlcv_ts(
+                dec(&b[1]),
+                dec(&b[2]),
+                dec(&b[3]),
+                dec(&vols[i]),
+                tss[i].as_i64().expect("ts"),
+            );
+            let want = keys(v, &["vwap", "upper", "lower"]);
+            assert!(
+                flat_eq(&[got.vwap, got.upper, got.lower], &want, Some(tol)),
+                "VWAP case {name} row {i}: rust {got:?} vs python {want:?}"
+            );
+        }
+    }
+    assert_eq!(n, 5, "VWAP case count");
 }

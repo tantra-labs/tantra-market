@@ -7,8 +7,8 @@ use proptest::prelude::*;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use tantra_market_indicators::{
-    BollingerBands, ChaikinMoneyFlow, Donchian, Ema, FisherTransform, HullMa, Indicator, Kst, Macd,
-    Mfi, Roc, Rsi, Sma, Stochastic, Trix, WilliamsR,
+    BollingerBands, ChaikinMoneyFlow, Donchian, Ema, HullMa, Indicator, Macd, Mfi, Roc, Rsi, Sma,
+    Stochastic, Trix, WilliamsR,
 };
 
 fn dec_prices(len: usize) -> impl Strategy<Value = Vec<Decimal>> {
@@ -90,8 +90,6 @@ fn all_f64_presentation_shims_reject_non_finite_without_mutating_state() {
     let mut rsi = Rsi::new(2);
     let mut roc = Roc::new(1);
     let mut hull = HullMa::new(2);
-    let mut fisher = FisherTransform::new(2);
-    let mut kst = Kst::new();
     let mut trix = Trix::new(1);
     let mut macd = Macd::new(2, 3, 2);
     let _ = &mut macd; // no f64 shim on Macd
@@ -102,8 +100,6 @@ fn all_f64_presentation_shims_reject_non_finite_without_mutating_state() {
         assert_eq!(rsi.update_f64(bad), None);
         assert_eq!(roc.update_f64(bad), None);
         assert_eq!(hull.update_f64(bad), None);
-        assert_eq!(fisher.update_f64(bad), None);
-        assert_eq!(kst.update_f64(bad), None);
         assert_eq!(trix.update_f64(bad), None);
     }
 
@@ -112,7 +108,5 @@ fn all_f64_presentation_shims_reject_non_finite_without_mutating_state() {
     assert!(!rsi.is_ready());
     assert!(!roc.is_ready());
     assert!(!hull.is_ready());
-    assert!(!fisher.is_ready());
-    assert!(!kst.is_ready());
     assert!(!trix.is_ready());
 }

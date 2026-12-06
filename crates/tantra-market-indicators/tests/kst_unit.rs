@@ -4,7 +4,7 @@ mod common;
 use common::assert_dec_close;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
-use tantra_market_indicators::{Indicator, Kst};
+use tantra_market_indicators::{Indicator, Kst, ParamError};
 
 #[test]
 fn constant_prices_give_a_zero_kst() {
@@ -18,16 +18,16 @@ fn constant_prices_give_a_zero_kst() {
 }
 
 #[test]
-fn first_value_appears_after_forty_five_closes() {
+fn first_value_appears_after_fifty_three_closes() {
     let mut k = Kst::new();
-    for i in 0..44 {
+    for i in 0..52 {
         assert_eq!(
             k.update(Decimal::from(100 + i)),
             None,
             "close {i} should be warmup"
         );
     }
-    assert!(k.update(dec!(144)).is_some());
+    assert!(k.update(dec!(152)).is_some());
 }
 
 #[test]
@@ -52,4 +52,25 @@ fn reset_requires_a_fresh_warmup() {
     k.reset();
     assert_eq!(k.value(), None);
     assert_eq!(k.update(dec!(100)), None);
+}
+
+#[test]
+fn zero_period_is_a_typed_error() {
+    assert!(matches!(
+        Kst::with_periods([10, 15, 0, 30], [10, 10, 10, 15], 9),
+        Err(ParamError(_))
+    ));
+}
+
+#[test]
+fn signal_is_the_sma_of_kst() {
+    let mut k = Kst::with_periods([1, 2, 3, 4], [1, 1, 1, 1], 2).unwrap();
+    let mut out = Vec::new();
+    for i in 0..12 {
+        if let Some(v) = k.update_kst(Decimal::from(100 + i * i)) {
+            out.push(v);
+        }
+    }
+    assert!(out.len() >= 2);
+    assert_dec_close(out[1].signal, (out[0].kst + out[1].kst) / dec!(2));
 }

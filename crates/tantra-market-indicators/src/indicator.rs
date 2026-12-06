@@ -33,3 +33,15 @@ pub trait Indicator {
         self.value().is_some()
     }
 }
+
+/// A constructor argument was outside the indicator's valid domain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParamError(pub &'static str);
+
+impl std::fmt::Display for ParamError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "invalid indicator parameter: {}", self.0)
+    }
+}
+
+impl std::error::Error for ParamError {}
