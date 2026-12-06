@@ -7,10 +7,12 @@
 use rust_decimal::Decimal;
 use std::str::FromStr;
 use tantra_market_indicators::{
-    AccumulationDistribution, Adx, Atr, AwesomeOscillator, BollingerBands, ChandelierExit, Dema,
-    Ema, EmaSeed, ForceIndex, HullMa, Indicator, Kama, KeltnerChannels, Lsma, Macd,
-    McGinleyDynamic, Momentum, ParabolicSar, PriceVolumeTrend, Rma, Roc, Rsi, Sma, Stochastic,
-    Supertrend, Tema, UltimateOscillator, Vwma, Wma,
+    AccumulationDistribution, Adx, Atr, AwesomeOscillator, Beta, BollingerBands,
+    BollingerBandwidth, BollingerPercentB, ChaikinOscillator, ChaikinVolatility, ChandelierExit,
+    Covariance, Dema, EaseOfMovement, Ema, EmaSeed, Envelope, ForceIndex, HullMa, Indicator, Kama,
+    KeltnerChannels, Lsma, Macd, McGinleyDynamic, Momentum, ParabolicSar, PriceVolumeTrend, Rma,
+    Roc, Rsi, Sma, StandardDeviation, Stochastic, Supertrend, Tema, UltimateOscillator,
+    VolumeOscillator, Vwma, Wma, ZScore,
 };
 
 /// Parses a Python `Decimal` string. Python keeps 28 significant digits, so a fraction can carry
@@ -537,4 +539,172 @@ fn accumulation_distribution_matches_python_golden() {
         |_| AccumulationDistribution::new(),
         |i, _, b, v| Some(i.update_hlcv(dec(&b[1]), dec(&b[2]), dec(&b[3]), v)),
     );
+}
+
+/// Replays every case of `kind` through `step(ind, close, row, volume, benchmark)` and compares the
+/// golden value rendered by `want`.
+fn replay2<I, O: PartialEq + std::fmt::Debug>(
+    kind: &str,
+    make: impl Fn(&serde_json::Value) -> I,
+    step: impl Fn(&mut I, Decimal, &[serde_json::Value], Decimal, Decimal) -> Option<O>,
+    want: impl Fn(&serde_json::Value) -> Option<O>,
+) {
+    let doc = doc();
+    let mut n = 0;
+    for c in doc["cases"].as_array().expect("cases") {
+        if c["indicator"] != kind {
+            continue;
+        }
+        n += 1;
+        let name = c["case"].as_str().expect("case");
+        let mut ind = make(&c["params"]);
+        let closes = c["closes"].as_array().expect("closes");
+        let bars = c["bars"].as_array().expect("bars");
+        let values = c["values"].as_array().expect("values");
+        let vols = c.get("volumes").and_then(|v| v.as_array());
+        let bench = c.get("benchmarks").and_then(|v| v.as_array());
+        assert_eq!(closes.len(), values.len(), "{kind} {name} length");
+        for (i, v) in values.iter().enumerate() {
+            let vol = vols.map_or(Decimal::ZERO, |vs| dec(&vs[i]));
+            let b = bench.map_or(Decimal::ZERO, |bs| dec(&bs[i]));
+            let got = step(
+                &mut ind,
+                dec(&closes[i]),
+                bars[i].as_array().expect("row"),
+                vol,
+                b,
+            );
+            let exp = want(v);
+            assert_eq!(
+                got, exp,
+                "{kind} case {name} row {i}: rust {got:?} vs python {exp:?}"
+            );
+        }
+    }
+    assert_eq!(n, 4, "{kind} case count");
+}
+
+fn scalar2(
+    kind: &str,
+    make: impl Fn(
+        &serde_json::Value,
+    )
+        -> Box<dyn FnMut(Decimal, &[serde_json::Value], Decimal, Decimal) -> Option<Decimal>>,
+) {
+    replay2(
+        kind,
+        make,
+        |f, c, b, v, bm| f(c, b, v, bm).map(r20),
+        |v| opt(v).map(r20),
+    );
+}
+
+#[test]
+fn bollinger_bandwidth_matches_python_golden() {
+    scalar2("BollingerBandwidth", |p| {
+        let mut i = BollingerBandwidth::new(p_usize(p, "period"), dec(&p["mult"]));
+        Box::new(move |c, _, _, _| i.update(c))
+    });
+}
+
+#[test]
+fn bollinger_percent_b_matches_python_golden() {
+    scalar2("BollingerPercentB", |p| {
+        let mut i = BollingerPercentB::new(p_usize(p, "period"), dec(&p["mult"]));
+        Box::new(move |c, _, _, _| i.update(c))
+    });
+}
+
+fn envelope_parity(kind: &str, make: impl Fn(usize, Decimal) -> Envelope) {
+    replay2(
+        kind,
+        |p| make(p_usize(p, "length"), dec(&p["percent"])),
+        |i, c, _, _, _| {
+            i.update(c)
+                .map(|v| (r20(v.upper), r20(v.middle), r20(v.lower)))
+        },
+        |v| {
+            (!v.is_null()).then(|| {
+                (
+                    r20(dec(&v["upper"])),
+                    r20(dec(&v["middle"])),
+                    r20(dec(&v["lower"])),
+                )
+            })
+        },
+    );
+}
+
+#[test]
+fn envelope_sma_matches_python_golden() {
+    envelope_parity("Envelope", Envelope::new_sma);
+}
+
+#[test]
+fn envelope_ema_matches_python_golden() {
+    envelope_parity("EnvelopeEma", Envelope::new_ema);
+}
+
+#[test]
+fn standard_deviation_matches_python_golden() {
+    scalar2("StandardDeviation", |p| {
+        let mut i = StandardDeviation::new(p_usize(p, "length"));
+        Box::new(move |c, _, _, _| i.update(c))
+    });
+}
+
+#[test]
+fn zscore_matches_python_golden() {
+    scalar2("ZScore", |p| {
+        let mut i = ZScore::new(p_usize(p, "length"));
+        Box::new(move |c, _, _, _| i.update(c))
+    });
+}
+
+#[test]
+fn covariance_matches_python_golden() {
+    scalar2("Covariance", |p| {
+        let mut i = Covariance::new(p_usize(p, "length"));
+        Box::new(move |c, _, _, b| i.update_pair(c, b))
+    });
+}
+
+#[test]
+fn beta_matches_python_golden() {
+    scalar2("Beta", |p| {
+        let mut i = Beta::new(p_usize(p, "length"));
+        Box::new(move |c, _, _, b| i.update_pair(c, b))
+    });
+}
+
+#[test]
+fn chaikin_oscillator_matches_python_golden() {
+    scalar2("ChaikinOscillator", |p| {
+        let mut i = ChaikinOscillator::new(p_usize(p, "fast"), p_usize(p, "slow"));
+        Box::new(move |_, b, v, _| i.update_hlcv(dec(&b[1]), dec(&b[2]), dec(&b[3]), v))
+    });
+}
+
+#[test]
+fn volume_oscillator_matches_python_golden() {
+    scalar2("VolumeOscillator", |p| {
+        let mut i = VolumeOscillator::new(p_usize(p, "short"), p_usize(p, "long"));
+        Box::new(move |_, _, v, _| i.update(v))
+    });
+}
+
+#[test]
+fn ease_of_movement_matches_python_golden() {
+    scalar2("EaseOfMovement", |p| {
+        let mut i = EaseOfMovement::new(p_usize(p, "period"), dec(&p["divisor"]));
+        Box::new(move |_, b, v, _| i.update_hlv(dec(&b[1]), dec(&b[2]), v))
+    });
+}
+
+#[test]
+fn chaikin_volatility_matches_python_golden() {
+    scalar2("ChaikinVolatility", |p| {
+        let mut i = ChaikinVolatility::new(p_usize(p, "length"), p_usize(p, "roc_length"));
+        Box::new(move |_, b, _, _| i.update_hl(dec(&b[1]), dec(&b[2])))
+    });
 }
