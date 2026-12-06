@@ -2,7 +2,7 @@
 
 use rust_decimal::Decimal;
 
-use crate::ema::Ema;
+use crate::ema::{Ema, EmaSeed};
 use crate::indicator::Indicator;
 
 /// The three series produced by [`Macd`].
@@ -51,6 +51,15 @@ impl Macd {
     ///
     /// Panics if `fast >= slow` or if any period is zero.
     pub fn new(fast: usize, slow: usize, signal: usize) -> Self {
+        Self::with_seed(fast, slow, signal, EmaSeed::First)
+    }
+
+    /// Creates a MACD whose three EMAs use the given seed mode.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `fast >= slow` or if any period is zero.
+    pub fn with_seed(fast: usize, slow: usize, signal: usize, seed: EmaSeed) -> Self {
         assert!(
             fast > 0 && slow > 0 && signal > 0,
             "MACD periods must be positive"
@@ -60,9 +69,9 @@ impl Macd {
             "MACD fast period must be less than slow period"
         );
         Self {
-            fast: Ema::new(fast),
-            slow: Ema::new(slow),
-            signal: Ema::new(signal),
+            fast: Ema::with_seed(fast, seed),
+            slow: Ema::with_seed(slow, seed),
+            signal: Ema::with_seed(signal, seed),
             last: None,
         }
     }

@@ -26,9 +26,9 @@ fn constant_range_gives_a_constant_mass_index_of_one_per_bar() {
 
 #[test]
 fn first_value_appears_once_the_ratio_window_fills() {
-    // e1 primes at bar 9, e2 at bar 17; 25 ratios then fill at bar 41.
+    // Both EMAs emit from bar 1 (first-value seed); 25 ratios fill at bar 25.
     let mut m = MassIndex::new(25);
-    for i in 0..40 {
+    for i in 0..24 {
         assert_eq!(
             m.update(&hlc(10.0, 8.0, 9.0)),
             None,

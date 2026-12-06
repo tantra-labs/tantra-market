@@ -21,11 +21,11 @@ fn reports_its_periods() {
 }
 
 #[test]
-fn first_value_arrives_after_slow_plus_signal_minus_one_inputs() {
+fn first_value_arrives_on_the_first_input() {
     let mut m = Macd::new(2, 3, 2);
     let out = feed(&mut m, &[dec!(1), dec!(2), dec!(3), dec!(4), dec!(5)]);
     let first = out.iter().position(Option::is_some).unwrap();
-    assert_eq!(first, 3 + 2 - 2);
+    assert_eq!(first, 0);
 }
 
 #[test]

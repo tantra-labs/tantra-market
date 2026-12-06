@@ -27,11 +27,10 @@ fn period_one_trix_is_the_pct_change_of_price() {
 fn constant_price_gives_zero_trix() {
     let mut t = Trix::new(3);
     let out = feed(&mut t, &[dec!(10); 30]);
-    // 3*3 = 9 inputs prime the triple EMA; input 8 (index 7) is the first
-    // percentage change, so index 6 is still warmup.
+    // First-value seeds prime the triple EMA at input 1; input 2 (index 1)
+    // is the first percentage change.
     assert_eq!(out[0], None);
-    assert_eq!(out[6], None);
-    assert_eq!(out[7], Some(dec!(0)));
+    assert_eq!(out[1], Some(dec!(0)));
     for v in out.iter().flatten() {
         assert_dec_close(*v, dec!(0));
     }

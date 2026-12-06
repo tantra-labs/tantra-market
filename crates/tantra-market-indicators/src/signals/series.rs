@@ -4,7 +4,7 @@
 //! indicator has primed, so a detector naturally cannot fire before its inputs are warm. Built
 //! with the incremental indicators in `tantra-indicators`, so the computation is causal.
 
-use crate::{Atr, Cpr, Ema, Indicator, Macd, MacdValue, Rsi, Sma, Vwap};
+use crate::{Atr, Cpr, Ema, EmaSeed, Indicator, Macd, MacdValue, Rsi, Sma, Vwap};
 use rust_decimal::prelude::ToPrimitive;
 use tantra_core::Bar;
 
@@ -68,10 +68,15 @@ impl Series {
         let mut cpr_tc = Vec::with_capacity(n);
         let mut atr = Vec::with_capacity(n);
 
-        let mut ema_fast_ind = Ema::new(params.ema_fast);
-        let mut ema_slow_ind = Ema::new(params.ema_slow);
+        let mut ema_fast_ind = Ema::with_seed(params.ema_fast, EmaSeed::Sma);
+        let mut ema_slow_ind = Ema::with_seed(params.ema_slow, EmaSeed::Sma);
         let mut rsi_ind = Rsi::new(params.rsi_period);
-        let mut macd_ind = Macd::new(params.macd_fast, params.macd_slow, params.macd_signal);
+        let mut macd_ind = Macd::with_seed(
+            params.macd_fast,
+            params.macd_slow,
+            params.macd_signal,
+            EmaSeed::Sma,
+        );
         let mut vol_sma_ind = Sma::new(params.vol_window);
         let mut vwap_ind = Vwap::new();
         let mut cpr_ind = Cpr::new();

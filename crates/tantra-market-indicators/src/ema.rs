@@ -8,25 +8,23 @@ use crate::sma::Sma;
 
 /// An exponential moving average, computed in `Decimal`.
 ///
-/// By default ([`EmaSeed::Sma`]) seeded with the SMA of the first `period`
-/// inputs, then smoothed using `alpha = 2 / (period + 1)`. This is the
-/// standard formulation used by most charting platforms; it converges to the
-/// same values as the recursive form once the seed effect decays.
+/// By default ([`EmaSeed::First`]) the first input becomes the value
+/// immediately and the recursion `alpha * x + (1 - alpha) * prev`, with
+/// `alpha = 2 / (period + 1)`, starts from the second input; this matches the
+/// Python `tantra_library` EMA.
 ///
-/// With [`EmaSeed::First`] (see [`Ema::with_seed`]) the first input becomes the
-/// value immediately and the recursion starts from the second input; this
-/// matches the Python `tantra_library` EMA.
+/// With [`EmaSeed::Sma`] (see [`Ema::with_seed`]) the EMA is instead seeded
+/// with the SMA of the first `period` inputs (no output before that), the
+/// formulation used by most charting platforms.
 ///
 /// ```
 /// use rust_decimal::Decimal;
 /// use tantra_market_indicators::{Ema, Indicator};
 ///
 /// let mut ema = Ema::new(3);
-/// assert_eq!(ema.update(Decimal::from(1)), None);
-/// assert_eq!(ema.update(Decimal::from(2)), None);
-/// assert_eq!(ema.update(Decimal::from(3)), Some(Decimal::from(2)));   // SMA seed = (1+2+3)/3
-/// assert_eq!(ema.update(Decimal::from(4)), Some(Decimal::from(3)));   // 0.5*4 + 0.5*2
-/// assert_eq!(ema.update(Decimal::from(5)), Some(Decimal::from(4)));   // 0.5*5 + 0.5*3
+/// assert_eq!(ema.update(Decimal::from(1)), Some(Decimal::from(1)));   // first-value seed
+/// assert_eq!(ema.update(Decimal::from(2)), Some(Decimal::new(15, 1))); // 0.5*2 + 0.5*1
+/// assert_eq!(ema.update(Decimal::from(3)), Some(Decimal::new(225, 2))); // 0.5*3 + 0.5*1.5
 /// ```
 #[derive(Clone, Debug)]
 pub struct Ema {
@@ -41,20 +39,20 @@ pub struct Ema {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum EmaSeed {
     /// Seed with the SMA of the first `period` inputs (no output before that).
-    #[default]
     Sma,
     /// Use the first input as the value immediately (emits from the first row).
+    #[default]
     First,
 }
 
 impl Ema {
-    /// Creates an EMA over `period` samples, SMA-seeded.
+    /// Creates an EMA over `period` samples, first-value seeded.
     ///
     /// # Panics
     ///
     /// Panics if `period` is zero.
     pub fn new(period: usize) -> Self {
-        Self::with_seed(period, EmaSeed::Sma)
+        Self::with_seed(period, EmaSeed::First)
     }
 
     /// Creates an EMA over `period` samples with an explicit seed mode.

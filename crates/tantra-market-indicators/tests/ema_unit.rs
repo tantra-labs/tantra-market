@@ -12,9 +12,9 @@ fn zero_period_panics() {
 }
 
 #[test]
-fn seeds_with_the_sma_then_applies_alpha() {
+fn sma_seed_mode_seeds_with_the_sma_then_applies_alpha() {
     // Period 3 -> alpha = 2 / (3 + 1) = 0.5; seed = mean(1, 2, 3) = 2.
-    let mut e = Ema::new(3);
+    let mut e = Ema::with_seed(3, EmaSeed::Sma);
     assert_eq!(e.period(), 3);
     assert_eq!(
         feed(&mut e, &[dec!(1), dec!(2), dec!(3), dec!(4), dec!(0)]),
@@ -24,8 +24,8 @@ fn seeds_with_the_sma_then_applies_alpha() {
 }
 
 #[test]
-fn reset_requires_a_fresh_seed() {
-    let mut e = Ema::new(2);
+fn sma_seed_reset_requires_a_fresh_seed() {
+    let mut e = Ema::with_seed(2, EmaSeed::Sma);
     feed(&mut e, &[dec!(1), dec!(3), dec!(5)]);
     e.reset();
     assert_eq!(e.value(), None);
@@ -53,11 +53,12 @@ fn first_seed_reset_restarts_from_next_input() {
 }
 
 #[test]
-fn default_new_is_still_sma_seeded() {
-    assert_eq!(EmaSeed::default(), EmaSeed::Sma);
+fn default_new_is_first_value_seeded() {
+    assert_eq!(EmaSeed::default(), EmaSeed::First);
     let mut e = Ema::new(3);
+    assert_eq!(e.period(), 3);
     assert_eq!(
         feed(&mut e, &[dec!(1), dec!(2), dec!(3)]),
-        [None, None, Some(dec!(2))]
+        [Some(dec!(1)), Some(dec!(1.5)), Some(dec!(2.25))]
     );
 }

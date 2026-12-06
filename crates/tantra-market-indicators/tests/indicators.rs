@@ -56,11 +56,11 @@ fn sma_reset_clears_state() {
 // --- EMA ---
 
 #[test]
-fn ema_seeds_from_sma() {
-    let mut e = Ema::new(3);
-    assert_eq!(e.update(dec!(1)), None);
-    assert_eq!(e.update(dec!(2)), None);
-    assert_eq!(e.update(dec!(3)), Some(dec!(2)));
+fn ema_seeds_from_first_value() {
+    let mut e = Ema::new(3); // alpha = 0.5
+    assert_eq!(e.update(dec!(1)), Some(dec!(1)));
+    assert_eq!(e.update(dec!(2)), Some(dec!(1.5)));
+    assert_eq!(e.update(dec!(3)), Some(dec!(2.25)));
 }
 
 #[test]
@@ -69,8 +69,8 @@ fn ema_smooths_after_seed() {
     for x in [dec!(1), dec!(2), dec!(3)] {
         e.update(x);
     }
-    assert_eq!(e.update(dec!(4)), Some(dec!(3)));
-    assert_eq!(e.update(dec!(5)), Some(dec!(4)));
+    assert_eq!(e.update(dec!(4)), Some(dec!(3.125))); // 0.5*4 + 0.5*2.25
+    assert_eq!(e.update(dec!(5)), Some(dec!(4.0625))); // 0.5*5 + 0.5*3.125
 }
 
 #[test]
@@ -81,7 +81,7 @@ fn ema_reset_clears_state() {
     }
     e.reset();
     assert!(!e.is_ready());
-    assert_eq!(e.update(dec!(1)), None);
+    assert_eq!(e.update(dec!(1)), Some(dec!(1)));
 }
 
 // --- RSI ---
@@ -190,13 +190,13 @@ fn macd_rejects_fast_ge_slow() {
 }
 
 #[test]
-fn macd_none_until_all_emas_primed() {
+fn macd_emits_from_the_first_input_with_first_value_seeds() {
     let mut m = Macd::new(2, 4, 2);
-    // Slow (4) + signal (2) -> needs at least 5 values before Some.
-    for i in 1..=4 {
-        assert_eq!(m.update(Decimal::from(i)), None, "at step {i}");
-    }
-    assert!(m.update(dec!(5)).is_some());
+    // Every EMA is first-value seeded, so fast == slow == first input and
+    // macd = signal = histogram = 0 at step 1.
+    let v = m.update(dec!(1)).unwrap();
+    assert_eq!((v.macd, v.signal, v.histogram), (dec!(0), dec!(0), dec!(0)));
+    assert!(m.update(dec!(2)).is_some());
 }
 
 #[test]
@@ -219,5 +219,6 @@ fn macd_reset_clears_state() {
     assert!(m.is_ready());
     m.reset();
     assert!(!m.is_ready());
-    assert_eq!(m.update(dec!(1)), None);
+    let v = m.update(dec!(1)).unwrap();
+    assert_eq!(v.macd, dec!(0));
 }
