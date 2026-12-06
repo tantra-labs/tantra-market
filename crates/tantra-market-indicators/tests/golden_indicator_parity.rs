@@ -17,6 +17,11 @@ use tantra_market_indicators::{
     Wma, ZScore,
 };
 
+use tantra_market_indicators::{
+    Alma, ChoppinessIndex, Correlation, FibonacciRetracement, HistoricalVolatility, HurstExponent,
+    KlingerOscillator, LinearRegression, VolatilityStop, WilliamsFractals,
+};
+
 /// Parses a Python `Decimal` string. Python keeps 28 significant digits, so a fraction can carry
 /// 29 decimal places (beyond `rust_decimal`'s 28) and tiny zeros print as `0E-25`; the extra
 /// digits are truncated, which is far below the `round_dp(20)` comparison tolerance.
@@ -960,4 +965,216 @@ fn put_call_ratio_matches_python_golden() {
         let mut i = PutCallRatio::new(p_usize(p, "smoothing"));
         Box::new(move |_, _, inp| i.update_pair(inp("put_volume"), inp("call_volume")))
     });
+}
+
+// ---- Batch 4 (root gap 0016): transcendental indicators compare within `B4_TOL`, the rest exactly ----
+
+/// Declared absolute tolerance for ln/exp/log10 results (`_B4_TOL` in `tools/gen_indicator_golden.py`).
+const B4_TOL: &str = "0.000000000001";
+
+fn flat_eq(got: &[Decimal], want: &[Decimal], tol: Option<Decimal>) -> bool {
+    got.len() == want.len()
+        && got.iter().zip(want).all(|(a, b)| match tol {
+            Some(t) => (*a - *b).abs() <= t,
+            None => r20(*a) == r20(*b),
+        })
+}
+
+/// Replays every case of `kind` through `step(ind, close, row, volume, benchmark)` (outputs
+/// flattened to decimals) and compares against `want`; `tol` is `None` for exact (20 dp) parity.
+fn replay4<I>(
+    kind: &str,
+    tol: Option<Decimal>,
+    make: impl Fn(&serde_json::Value) -> I,
+    step: impl Fn(&mut I, Decimal, &[serde_json::Value], Decimal, Decimal) -> Option<Vec<Decimal>>,
+    want: impl Fn(&serde_json::Value) -> Vec<Decimal>,
+) {
+    let doc = doc();
+    let mut n = 0;
+    for c in doc["cases"].as_array().expect("cases") {
+        if c["indicator"] != kind {
+            continue;
+        }
+        n += 1;
+        let name = c["case"].as_str().expect("case");
+        let mut ind = make(&c["params"]);
+        let closes = c["closes"].as_array().expect("closes");
+        let bars = c["bars"].as_array().expect("bars");
+        let values = c["values"].as_array().expect("values");
+        let vols = c.get("volumes").and_then(|v| v.as_array());
+        let bench = c.get("benchmarks").and_then(|v| v.as_array());
+        assert_eq!(closes.len(), values.len(), "{kind} {name} length");
+        for (i, v) in values.iter().enumerate() {
+            let vol = vols.map_or(Decimal::ZERO, |vs| dec(&vs[i]));
+            let b = bench.map_or(Decimal::ZERO, |bs| dec(&bs[i]));
+            let got = step(
+                &mut ind,
+                dec(&closes[i]),
+                bars[i].as_array().expect("row"),
+                vol,
+                b,
+            );
+            let exp = (!v.is_null()).then(|| want(v));
+            let ok = match (&got, &exp) {
+                (None, None) => true,
+                (Some(g), Some(e)) => flat_eq(g, e, tol),
+                _ => false,
+            };
+            assert!(
+                ok,
+                "{kind} case {name} row {i}: rust {got:?} vs python {exp:?} (tol {tol:?})"
+            );
+        }
+    }
+    assert_eq!(n, 5, "{kind} case count");
+}
+
+fn b4_tol() -> Option<Decimal> {
+    Some(Decimal::from_str(B4_TOL).expect("tolerance"))
+}
+
+fn one(v: &serde_json::Value) -> Vec<Decimal> {
+    vec![dec(v)]
+}
+
+fn keys(v: &serde_json::Value, ks: &[&str]) -> Vec<Decimal> {
+    ks.iter().map(|k| dec(&v[*k])).collect()
+}
+
+fn flag(b: bool) -> Decimal {
+    if b { Decimal::ONE } else { Decimal::ZERO }
+}
+
+#[test]
+fn alma_matches_python_golden() {
+    replay4(
+        "Alma",
+        b4_tol(),
+        |p| Alma::new(p_usize(p, "period"), dec(&p["offset"]), dec(&p["sigma"])),
+        |i, c, _, _, _| i.update(c).map(|v| vec![v]),
+        one,
+    );
+}
+
+#[test]
+fn hurst_exponent_matches_python_golden() {
+    replay4(
+        "HurstExponent",
+        b4_tol(),
+        |p| HurstExponent::new(p_usize(p, "length")),
+        |i, c, _, _, _| i.update(c).map(|v| vec![v]),
+        one,
+    );
+}
+
+#[test]
+fn historical_volatility_matches_python_golden() {
+    replay4(
+        "HistoricalVolatility",
+        b4_tol(),
+        |p| HistoricalVolatility::new(p_usize(p, "length"), dec(&p["periods_per_year"])),
+        |i, c, _, _, _| i.update(c).map(|v| vec![v]),
+        one,
+    );
+}
+
+#[test]
+fn choppiness_index_matches_python_golden() {
+    replay4(
+        "ChoppinessIndex",
+        b4_tol(),
+        |p| ChoppinessIndex::new(p_usize(p, "length")),
+        |i, _, b, _, _| {
+            i.update_hlc(dec(&b[1]), dec(&b[2]), dec(&b[3]))
+                .map(|v| vec![v])
+        },
+        one,
+    );
+}
+
+#[test]
+fn correlation_matches_python_golden() {
+    replay4(
+        "Correlation",
+        None,
+        |p| Correlation::new(p_usize(p, "length")),
+        |i, c, _, _, bm| i.update_pair(c, bm).map(|v| vec![v]),
+        one,
+    );
+}
+
+#[test]
+fn williams_fractals_matches_python_golden() {
+    replay4(
+        "WilliamsFractals",
+        None,
+        |_| WilliamsFractals::new(),
+        |i, _, b, _, _| {
+            i.update_hl(dec(&b[1]), dec(&b[2]))
+                .map(|v| vec![flag(v.up), flag(v.down)])
+        },
+        |v| keys(v, &["up", "down"]),
+    );
+}
+
+#[test]
+fn fibonacci_retracement_matches_python_golden() {
+    replay4(
+        "FibonacciRetracement",
+        None,
+        |p| FibonacciRetracement::new(p_usize(p, "length")),
+        |i, _, b, _, _| {
+            i.update_hl(dec(&b[1]), dec(&b[2]))
+                .map(|v| v.levels.to_vec())
+        },
+        |v| keys(v, &["l0", "l236", "l382", "l500", "l618", "l786", "l1000"]),
+    );
+}
+
+#[test]
+fn linear_regression_matches_python_golden() {
+    replay4(
+        "LinearRegression",
+        None,
+        |p| {
+            LinearRegression::new(
+                p_usize(p, "length"),
+                dec(&p["upper_deviation"]),
+                dec(&p["lower_deviation"]),
+            )
+        },
+        |i, c, _, _, _| {
+            i.update(c)
+                .map(|v| vec![v.value, v.slope, v.upper, v.lower])
+        },
+        |v| keys(v, &["value", "slope", "upper", "lower"]),
+    );
+}
+
+#[test]
+fn klinger_oscillator_matches_python_golden() {
+    replay4(
+        "KlingerOscillator",
+        None,
+        |p| KlingerOscillator::new(p_usize(p, "fast"), p_usize(p, "slow"), p_usize(p, "signal")),
+        |i, _, b, v, _| {
+            i.update_hlcv(dec(&b[1]), dec(&b[2]), dec(&b[3]), v)
+                .map(|k| vec![k.klinger, k.signal])
+        },
+        |v| keys(v, &["klinger", "signal"]),
+    );
+}
+
+#[test]
+fn volatility_stop_matches_python_golden() {
+    replay4(
+        "VolatilityStop",
+        None,
+        |p| VolatilityStop::new(p_usize(p, "length"), dec(&p["mult"])),
+        |i, _, b, _, _| {
+            i.update_hlc(dec(&b[1]), dec(&b[2]), dec(&b[3]))
+                .map(|v| vec![v.value, if v.up { Decimal::ONE } else { -Decimal::ONE }])
+        },
+        |v| keys(v, &["value", "direction"]),
+    );
 }
