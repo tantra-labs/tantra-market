@@ -7,8 +7,10 @@
 use rust_decimal::Decimal;
 use std::str::FromStr;
 use tantra_market_indicators::{
-    Adx, Atr, BollingerBands, ChandelierExit, Ema, EmaSeed, HullMa, Indicator, KeltnerChannels,
-    Macd, ParabolicSar, Rma, Roc, Rsi, Sma, Stochastic, Supertrend, UltimateOscillator,
+    AccumulationDistribution, Adx, Atr, AwesomeOscillator, BollingerBands, ChandelierExit, Dema,
+    Ema, EmaSeed, ForceIndex, HullMa, Indicator, Kama, KeltnerChannels, Lsma, Macd,
+    McGinleyDynamic, Momentum, ParabolicSar, PriceVolumeTrend, Rma, Roc, Rsi, Sma, Stochastic,
+    Supertrend, Tema, UltimateOscillator, Vwma, Wma,
 };
 
 /// Parses a Python `Decimal` string. Python keeps 28 significant digits, so a fraction can carry
@@ -383,5 +385,156 @@ fn parabolic_sar_matches_python_golden() {
         |p| ParabolicSar::with_start(dec(&p["start"]), dec(&p["step"]), dec(&p["cap"])),
         |ind, b| ind.update_hl(dec(&b[1]), dec(&b[2])).map(r20),
         |v| opt(v).map(r20),
+    );
+}
+
+/// Replays every case of `kind` (closes, `[o, h, l, c]` bars and optional volumes) through `step`.
+fn replay_parity<I>(
+    kind: &str,
+    make: impl Fn(&serde_json::Value) -> I,
+    step: impl Fn(&mut I, Decimal, &[serde_json::Value], Decimal) -> Option<Decimal>,
+) {
+    let doc = doc();
+    let mut n = 0;
+    for c in doc["cases"].as_array().expect("cases") {
+        if c["indicator"] != kind {
+            continue;
+        }
+        n += 1;
+        let name = c["case"].as_str().expect("case");
+        let mut ind = make(&c["params"]);
+        let closes = c["closes"].as_array().expect("closes");
+        let bars = c["bars"].as_array().expect("bars");
+        let values = c["values"].as_array().expect("values");
+        let vols = c.get("volumes").and_then(|v| v.as_array());
+        assert_eq!(closes.len(), values.len(), "{kind} {name} length");
+        for (i, v) in values.iter().enumerate() {
+            let vol = vols.map_or(Decimal::ZERO, |vs| dec(&vs[i]));
+            let got = step(
+                &mut ind,
+                dec(&closes[i]),
+                bars[i].as_array().expect("row"),
+                vol,
+            )
+            .map(r20);
+            let want = opt(v).map(r20);
+            assert_eq!(
+                got, want,
+                "{kind} case {name} row {i}: rust {got:?} vs python {want:?}"
+            );
+        }
+    }
+    assert_eq!(n, 4, "{kind} case count");
+}
+
+fn p_usize(p: &serde_json::Value, k: &str) -> usize {
+    p[k].as_u64().expect(k) as usize
+}
+
+#[test]
+fn wma_matches_python_golden() {
+    replay_parity(
+        "WMA",
+        |p| Wma::new(p_usize(p, "period")),
+        |i, c, _, _| i.update(c),
+    );
+}
+
+#[test]
+fn dema_matches_python_golden() {
+    replay_parity(
+        "DEMA",
+        |p| Dema::new(p_usize(p, "period")),
+        |i, c, _, _| i.update(c),
+    );
+}
+
+#[test]
+fn tema_matches_python_golden() {
+    replay_parity(
+        "TEMA",
+        |p| Tema::new(p_usize(p, "period")),
+        |i, c, _, _| i.update(c),
+    );
+}
+
+#[test]
+fn kama_matches_python_golden() {
+    replay_parity(
+        "KAMA",
+        |p| Kama::new(p_usize(p, "period"), p_usize(p, "fast"), p_usize(p, "slow")),
+        |i, c, _, _| i.update(c),
+    );
+}
+
+#[test]
+fn lsma_matches_python_golden() {
+    replay_parity(
+        "LSMA",
+        |p| Lsma::new(p_usize(p, "period"), p_usize(p, "offset")),
+        |i, c, _, _| i.update(c),
+    );
+}
+
+#[test]
+fn mcginley_matches_python_golden() {
+    replay_parity(
+        "McGinleyDynamic",
+        |p| McGinleyDynamic::new(p_usize(p, "period"), dec(&p["k"])),
+        |i, c, _, _| i.update(c),
+    );
+}
+
+#[test]
+fn vwma_matches_python_golden() {
+    replay_parity(
+        "VWMA",
+        |p| Vwma::new(p_usize(p, "period")),
+        |i, c, _, v| i.update_cv(c, v),
+    );
+}
+
+#[test]
+fn momentum_matches_python_golden() {
+    replay_parity(
+        "Momentum",
+        |p| Momentum::new(p_usize(p, "period")),
+        |i, c, _, _| i.update(c),
+    );
+}
+
+#[test]
+fn awesome_oscillator_matches_python_golden() {
+    replay_parity(
+        "AwesomeOscillator",
+        |p| AwesomeOscillator::new(p_usize(p, "fast"), p_usize(p, "slow")),
+        |i, _, b, _| i.update_hl(dec(&b[1]), dec(&b[2])),
+    );
+}
+
+#[test]
+fn force_index_matches_python_golden() {
+    replay_parity(
+        "ForceIndex",
+        |p| ForceIndex::new(p_usize(p, "period")),
+        |i, c, _, v| i.update_cv(c, v),
+    );
+}
+
+#[test]
+fn price_volume_trend_matches_python_golden() {
+    replay_parity(
+        "PriceVolumeTrend",
+        |_| PriceVolumeTrend::new(),
+        |i, c, _, v| Some(i.update_cv(c, v)),
+    );
+}
+
+#[test]
+fn accumulation_distribution_matches_python_golden() {
+    replay_parity(
+        "AccumulationDistribution",
+        |_| AccumulationDistribution::new(),
+        |i, _, b, v| Some(i.update_hlcv(dec(&b[1]), dec(&b[2]), dec(&b[3]), v)),
     );
 }
