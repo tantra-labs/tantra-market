@@ -13,6 +13,7 @@ use crate::indicator::Indicator;
 /// 0.02 to `AF` up to 0.20. The trend flips when price crosses SAR.
 #[derive(Clone, Debug)]
 pub struct ParabolicSar {
+    af_start: Decimal,
     af_step: Decimal,
     af_max: Decimal,
     sar: Option<Decimal>,
@@ -37,16 +38,27 @@ impl ParabolicSar {
     ///
     /// Panics if `af_step` is non-positive or `af_max < af_step`.
     pub fn new(af_step: Decimal, af_max: Decimal) -> Self {
+        Self::with_start(af_step, af_step, af_max)
+    }
+
+    /// Creates a Parabolic SAR whose acceleration factor starts (and resets on a flip) at
+    /// `af_start`, grows by `af_step` per new extreme and is capped at `af_max`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `af_start` or `af_step` is non-positive or `af_max < af_start`.
+    pub fn with_start(af_start: Decimal, af_step: Decimal, af_max: Decimal) -> Self {
         assert!(
-            af_step > Decimal::ZERO,
+            af_start > Decimal::ZERO && af_step > Decimal::ZERO,
             "SAR acceleration step must be positive"
         );
-        assert!(af_max >= af_step, "SAR acceleration cap must be >= step");
+        assert!(af_max >= af_start, "SAR acceleration cap must be >= step");
         Self {
+            af_start,
             af_step,
             af_max,
             sar: None,
-            af: af_step,
+            af: af_start,
             ep: Decimal::ZERO,
             is_up: true,
             prev_high: None,
@@ -69,7 +81,7 @@ impl ParabolicSar {
                 if self.sar.is_none() {
                     // Second bar: seed an uptrend on the first bar's low.
                     self.sar = Some(prev_low);
-                    self.af = self.af_step;
+                    self.af = self.af_start;
                     self.ep = high.max(prev_high);
                     self.is_up = true;
                 } else {
@@ -82,13 +94,13 @@ impl ParabolicSar {
                         // Flip to a downtrend.
                         self.is_up = false;
                         self.sar = Some(self.ep);
-                        self.af = self.af_step;
+                        self.af = self.af_start;
                         self.ep = low;
                     } else if !self.is_up && high > next_sar {
                         // Flip to an uptrend.
                         self.is_up = true;
                         self.sar = Some(self.ep);
-                        self.af = self.af_step;
+                        self.af = self.af_start;
                         self.ep = high;
                     } else {
                         // Stay in trend; clamp the SAR inside the prior/current
@@ -135,7 +147,7 @@ impl Indicator for ParabolicSar {
 
     fn reset(&mut self) {
         self.sar = None;
-        self.af = self.af_step;
+        self.af = self.af_start;
         self.ep = Decimal::ZERO;
         self.is_up = true;
         self.prev_high = None;

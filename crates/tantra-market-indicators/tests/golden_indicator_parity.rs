@@ -7,7 +7,8 @@
 use rust_decimal::Decimal;
 use std::str::FromStr;
 use tantra_market_indicators::{
-    Adx, Atr, BollingerBands, Ema, EmaSeed, Indicator, Macd, Rsi, Sma, Stochastic, Supertrend,
+    Adx, Atr, BollingerBands, ChandelierExit, Ema, EmaSeed, HullMa, Indicator, KeltnerChannels,
+    Macd, ParabolicSar, Rma, Roc, Rsi, Sma, Stochastic, Supertrend, UltimateOscillator,
 };
 
 /// Parses a Python `Decimal` string. Python keeps 28 significant digits, so a fraction can carry
@@ -272,4 +273,115 @@ fn stochastic_matches_python_golden() {
         }
     }
     assert_eq!(n, 4, "stochastic case count");
+}
+
+#[test]
+fn roc_matches_python_golden() {
+    scalar_parity("ROC", Roc::new);
+}
+
+#[test]
+fn rma_matches_python_golden() {
+    scalar_parity("RMA", Rma::new);
+}
+
+#[test]
+fn hma_matches_python_golden() {
+    scalar_parity("HMA", HullMa::new);
+}
+
+/// Replays the `[open, high, low, close]` rows of every case of `kind` through `step`,
+/// comparing against the golden value rendered by `want`.
+fn bar_parity<I, O: PartialEq + std::fmt::Debug>(
+    kind: &str,
+    make: impl Fn(&serde_json::Value) -> I,
+    step: impl Fn(&mut I, &[serde_json::Value]) -> Option<O>,
+    want: impl Fn(&serde_json::Value) -> Option<O>,
+) {
+    let doc = doc();
+    let mut n = 0;
+    for c in doc["cases"].as_array().expect("cases") {
+        if c["indicator"] != kind {
+            continue;
+        }
+        n += 1;
+        let name = c["case"].as_str().expect("case");
+        let mut ind = make(&c["params"]);
+        let bars = c["bars"].as_array().expect("bars");
+        let values = c["values"].as_array().expect("values");
+        assert_eq!(bars.len(), values.len(), "{kind} {name} length");
+        for (i, (b, v)) in bars.iter().zip(values).enumerate() {
+            let got = step(&mut ind, b.as_array().expect("row"));
+            let exp = want(v);
+            assert_eq!(
+                got, exp,
+                "{kind} case {name} row {i}: rust {got:?} vs python {exp:?}"
+            );
+        }
+    }
+    assert_eq!(n, 4, "{kind} case count");
+}
+
+#[test]
+fn ultimate_oscillator_matches_python_golden() {
+    bar_parity(
+        "UltimateOscillator",
+        |_| UltimateOscillator::new(),
+        |ind, b| ind.update_hlc(dec(&b[1]), dec(&b[2]), dec(&b[3])).map(r20),
+        |v| opt(v).map(r20),
+    );
+}
+
+#[test]
+fn chandelier_matches_python_golden() {
+    bar_parity(
+        "ChandelierExit",
+        |p| {
+            ChandelierExit::new(
+                p["period"].as_u64().expect("period") as usize,
+                dec(&p["mult"]),
+            )
+        },
+        |ind, b| {
+            ind.update_hlc(dec(&b[1]), dec(&b[2]), dec(&b[3]))
+                .map(|v| (r20(v.long_stop), r20(v.short_stop)))
+        },
+        |v| (!v.is_null()).then(|| (r20(dec(&v["long_stop"])), r20(dec(&v["short_stop"])))),
+    );
+}
+
+#[test]
+fn keltner_matches_python_golden() {
+    bar_parity(
+        "Keltner",
+        |p| {
+            KeltnerChannels::new(
+                p["period"].as_u64().expect("period") as usize,
+                dec(&p["mult"]),
+            )
+        },
+        |ind, b| {
+            ind.update_hlc(dec(&b[1]), dec(&b[2]), dec(&b[3]))
+                .map(|v| (r20(v.upper), r20(v.middle), r20(v.lower)))
+        },
+        |v| {
+            (!v.is_null()).then(|| {
+                (
+                    r20(dec(&v["upper"])),
+                    r20(dec(&v["middle"])),
+                    r20(dec(&v["lower"])),
+                )
+            })
+        },
+    );
+}
+
+#[test]
+fn parabolic_sar_matches_python_golden() {
+    bar_parity(
+        "ParabolicSar",
+        |p| ParabolicSar::with_start(dec(&p["start"]), dec(&p["step"]), dec(&p["cap"])),
+        |ind, b| ind.update_hl(dec(&b[1]), dec(&b[2])).map(r20),
+        |v| opt(v).map(r20),
+    );
 }
