@@ -6,17 +6,19 @@ use rust_decimal::Decimal;
 
 use crate::indicator::Indicator;
 
-/// Money Flow Index, computed in `Decimal`.
+/// Standard (TradingView) Money Flow Index, computed in `Decimal`.
 ///
-/// `MFI = 100 − 100 / (1 + positive_flow / negative_flow)` over the last
-/// `period` bars, where each bar contributes `money_flow_multiplier * volume`
-/// and the multiplier is `((C − L) − (H − C)) / (H − L)` (zero for a
-/// doji/zero-range bar). Range is `[0, 100]`; above 80 / below 20 are the
-/// classic overbought / oversold signals.
+/// Typical price `tp = (H + L + C) / 3`, raw flow `tp * volume`, classified as
+/// positive/negative by `tp` against the previous bar's `tp` (unchanged `tp`
+/// counts as neither). `MFI = 100 − 100 / (1 + Σpositive / Σnegative)` over the
+/// last `period` flows, so the first value appears after `period + 1` bars. No
+/// flow at all yields 50, only positive flow 100, only negative flow 0.
 #[derive(Clone, Debug)]
 pub struct Mfi {
     period: usize,
-    flows: VecDeque<Decimal>,
+    prev_tp: Option<Decimal>,
+    pos: VecDeque<Decimal>,
+    neg: VecDeque<Decimal>,
     last: Option<Decimal>,
 }
 
@@ -30,7 +32,9 @@ impl Mfi {
         assert!(period > 0, "MFI period must be positive");
         Self {
             period,
-            flows: VecDeque::with_capacity(period),
+            prev_tp: None,
+            pos: VecDeque::with_capacity(period),
+            neg: VecDeque::with_capacity(period),
             last: None,
         }
     }
@@ -40,8 +44,8 @@ impl Mfi {
         self.period
     }
 
-    /// The money-flow multiplier of a bar: `((C − L) − (H − C)) / (H − L)`,
-    /// zero when the bar has no range.
+    /// The Chaikin-style close-location multiplier `((C − L) − (H − C)) / (H − L)`,
+    /// zero when the bar has no range. Used by `ChaikinMoneyFlow`, not by MFI itself.
     pub fn multiplier(high: Decimal, low: Decimal, close: Decimal) -> Decimal {
         let range = high - low;
         if range <= Decimal::ZERO {
@@ -59,34 +63,29 @@ impl Mfi {
         close: Decimal,
         volume: Decimal,
     ) -> Option<Decimal> {
-        let flow = Self::multiplier(high, low, close) * volume;
-        self.flows.push_back(flow);
-        if self.flows.len() > self.period {
-            self.flows.pop_front();
+        let tp = (high + low + close) / Decimal::from(3);
+        let prev = self.prev_tp.replace(tp)?;
+        let raw = tp * volume;
+        self.pos
+            .push_back(if tp > prev { raw } else { Decimal::ZERO });
+        self.neg
+            .push_back(if tp < prev { raw } else { Decimal::ZERO });
+        if self.pos.len() > self.period {
+            self.pos.pop_front();
+            self.neg.pop_front();
         }
-        if self.flows.len() < self.period {
+        if self.pos.len() < self.period {
             return None;
         }
-
-        let positive: Decimal = self
-            .flows
-            .iter()
-            .copied()
-            .filter(|f| *f > Decimal::ZERO)
-            .sum();
-        let negative: Decimal = self
-            .flows
-            .iter()
-            .copied()
-            .filter(|f| *f < Decimal::ZERO)
-            .map(|f| -f)
-            .sum();
+        let positive: Decimal = self.pos.iter().copied().sum();
+        let negative: Decimal = self.neg.iter().copied().sum();
         let hundred = Decimal::from(100);
-        let fifty = Decimal::from(50);
         let v = if negative.is_zero() {
-            if positive.is_zero() { fifty } else { hundred }
-        } else if positive.is_zero() {
-            Decimal::ZERO
+            if positive.is_zero() {
+                Decimal::from(50)
+            } else {
+                hundred
+            }
         } else {
             hundred - hundred / (Decimal::ONE + positive / negative)
         };
@@ -113,7 +112,9 @@ impl Indicator for Mfi {
     }
 
     fn reset(&mut self) {
-        self.flows.clear();
+        self.prev_tp = None;
+        self.pos.clear();
+        self.neg.clear();
         self.last = None;
     }
 }

@@ -11,15 +11,25 @@ fn zero_period_panics() {
     let _ = Mfi::new(0);
 }
 
+// Semantics changed from the former Chaikin-style close-location flow to the standard
+// typical-price MFI (root gap 0016 batch 5); these three tests were rewritten accordingly.
 #[test]
-fn all_positive_flow_is_one_hundred() {
+fn needs_period_plus_one_bars_and_all_positive_flow_is_one_hundred() {
     let mut m = Mfi::new(2);
-    // bar1: mfm = ((9-8) - (10-9)) / 2 = 0 -> flow 0.
     assert_eq!(m.update(&hlcv(10.0, 8.0, 9.0, 10.0)), None);
-    // bar2: mfm = ((11-9) - (11-11)) / 2 = 1 -> flow 10 -> MFI 100.
-    assert_dec_close(m.update(&hlcv(11.0, 9.0, 11.0, 10.0)).unwrap(), dec!(100));
-    // bar3: mfm = ((10-10) - (12-10)) / 2 = -1 -> flow -10 -> MFI 50.
-    assert_dec_close(m.update(&hlcv(12.0, 10.0, 10.0, 10.0)).unwrap(), dec!(50));
+    assert_eq!(m.update(&hlcv(11.0, 9.0, 10.0, 10.0)), None);
+    assert_dec_close(m.update(&hlcv(12.0, 10.0, 11.0, 10.0)).unwrap(), dec!(100));
+}
+
+#[test]
+fn all_negative_flow_is_zero_and_mixed_flow_is_between() {
+    let mut m = Mfi::new(2);
+    m.update(&hlcv(12.0, 10.0, 11.0, 10.0));
+    m.update(&hlcv(11.0, 9.0, 10.0, 10.0));
+    assert_dec_close(m.update(&hlcv(10.0, 8.0, 9.0, 10.0)).unwrap(), dec!(0));
+    // tp 9 -> 10: positive flow 100, negative flow 90 from the prior down bar -> 100 * 100 / 190.
+    let v = m.update(&hlcv(11.0, 9.0, 10.0, 10.0)).unwrap();
+    assert_dec_close(v, dec!(10000) / dec!(190));
 }
 
 #[test]
@@ -42,6 +52,7 @@ fn reset_requires_a_fresh_window() {
     let mut m = Mfi::new(2);
     m.update(&hlcv(10.0, 8.0, 9.0, 5.0));
     m.update(&hlcv(11.0, 9.0, 11.0, 5.0));
+    m.update(&hlcv(12.0, 10.0, 12.0, 5.0));
     m.reset();
     assert_eq!(m.value(), None);
     assert_eq!(m.update(&hlcv(10.0, 8.0, 9.0, 5.0)), None);

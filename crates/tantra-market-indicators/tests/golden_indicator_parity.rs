@@ -19,7 +19,7 @@ use tantra_market_indicators::{
 
 use tantra_market_indicators::{
     Alma, ChoppinessIndex, Correlation, FibonacciRetracement, HistoricalVolatility, HurstExponent,
-    KlingerOscillator, LinearRegression, VolatilityStop, WilliamsFractals,
+    KlingerOscillator, LinearRegression, Mfi, VolatilityStop, WilliamsFractals,
 };
 
 /// Parses a Python `Decimal` string. Python keeps 28 significant digits, so a fraction can carry
@@ -1176,5 +1176,19 @@ fn volatility_stop_matches_python_golden() {
                 .map(|v| vec![v.value, if v.up { Decimal::ONE } else { -Decimal::ONE }])
         },
         |v| keys(v, &["value", "direction"]),
+    );
+}
+
+#[test]
+fn mfi_matches_python_golden() {
+    replay4(
+        "MFI",
+        None,
+        |p| Mfi::new(p_usize(p, "period")),
+        |i, _, b, v, _| {
+            i.update_hlcv(dec(&b[1]), dec(&b[2]), dec(&b[3]), v)
+                .map(|x| vec![x])
+        },
+        |v| vec![dec(v)],
     );
 }
