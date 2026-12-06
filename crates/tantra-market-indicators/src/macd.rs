@@ -20,9 +20,10 @@ pub struct MacdValue {
 /// MACD: fast EMA minus slow EMA, with an EMA of that difference as the
 /// signal line, computed in `Decimal`.
 ///
-/// The first output appears once the slow EMA and the signal EMA have both
-/// primed. With typical settings (12, 26, 9) that's after `26 + 9 - 1 = 34`
-/// inputs.
+/// With the default first-value seeding ([`EmaSeed::First`]) every EMA emits from
+/// the first input, so MACD emits from the first input too; use
+/// [`Macd::with_seed`] with [`EmaSeed::Sma`] for the classic warm-up of
+/// `slow + signal - 1` inputs.
 ///
 /// ```
 /// use rust_decimal::Decimal;
