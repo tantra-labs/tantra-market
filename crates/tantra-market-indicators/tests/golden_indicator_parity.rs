@@ -7,12 +7,14 @@
 use rust_decimal::Decimal;
 use std::str::FromStr;
 use tantra_market_indicators::{
-    AccumulationDistribution, Adx, Atr, AwesomeOscillator, Beta, BollingerBands,
-    BollingerBandwidth, BollingerPercentB, ChaikinOscillator, ChaikinVolatility, ChandelierExit,
-    Covariance, Dema, EaseOfMovement, Ema, EmaSeed, Envelope, ForceIndex, HullMa, Indicator, Kama,
-    KeltnerChannels, Lsma, Macd, McGinleyDynamic, Momentum, ParabolicSar, PriceVolumeTrend, Rma,
-    Roc, Rsi, Sma, StandardDeviation, Stochastic, Supertrend, Tema, UltimateOscillator,
-    VolumeOscillator, Vwma, Wma, ZScore,
+    AccumulationDistribution, AdvanceDeclineLine, Adx, Atr, AwesomeOscillator, Beta,
+    BollingerBands, BollingerBandwidth, BollingerPercentB, ChaikinOscillator, ChaikinVolatility,
+    ChandeKrollStop, ChandelierExit, ConnorsRsi, CoppockCurve, Covariance, Dema, EaseOfMovement,
+    Ema, EmaSeed, Envelope, ForceIndex, HullMa, Indicator, Kama, Kdj, KdjMa, KeltnerChannels, Lsma,
+    Macd, McClellanOscillator, McGinleyDynamic, Momentum, ParabolicSar, PriceVolumeTrend,
+    PutCallRatio, RelativeVigorIndex, Rma, Roc, Rsi, Sma, StandardDeviation, StochRsi, Stochastic,
+    Supertrend, Tema, Trin, Tsi, UltimateOscillator, UpDownVolumeRatio, VolumeOscillator, Vwma,
+    Wma, ZScore,
 };
 
 /// Parses a Python `Decimal` string. Python keeps 28 significant digits, so a fraction can carry
@@ -706,5 +708,256 @@ fn chaikin_volatility_matches_python_golden() {
     scalar2("ChaikinVolatility", |p| {
         let mut i = ChaikinVolatility::new(p_usize(p, "length"), p_usize(p, "roc_length"));
         Box::new(move |_, b, _, _| i.update_hl(dec(&b[1]), dec(&b[2])))
+    });
+}
+
+/// Replays every case of `kind` through `step(ind, close, row, inputs, i)`; `want` renders the
+/// golden value as a comparable output.
+fn replay3<I, O: PartialEq + std::fmt::Debug>(
+    kind: &str,
+    make: impl Fn(&serde_json::Value) -> I,
+    step: impl Fn(&mut I, Decimal, &[serde_json::Value], &dyn Fn(&str) -> Decimal) -> Option<O>,
+    want: impl Fn(&serde_json::Value) -> Option<O>,
+) {
+    let doc = doc();
+    let mut n = 0;
+    for c in doc["cases"].as_array().expect("cases") {
+        if c["indicator"] != kind {
+            continue;
+        }
+        n += 1;
+        let name = c["case"].as_str().expect("case");
+        let mut ind = make(&c["params"]);
+        let closes = c["closes"].as_array().expect("closes");
+        let bars = c["bars"].as_array().expect("bars");
+        let values = c["values"].as_array().expect("values");
+        assert_eq!(closes.len(), values.len(), "{kind} {name} length");
+        for (i, v) in values.iter().enumerate() {
+            let input = |k: &str| dec(&c["inputs"][k][i]);
+            let got = step(
+                &mut ind,
+                dec(&closes[i]),
+                bars[i].as_array().expect("row"),
+                &input,
+            );
+            let exp = want(v);
+            assert_eq!(
+                got, exp,
+                "{kind} case {name} row {i}: rust {got:?} vs python {exp:?}"
+            );
+        }
+    }
+    assert_eq!(n, 4, "{kind} case count");
+}
+
+fn scalar3(
+    kind: &str,
+    make: impl Fn(
+        &serde_json::Value,
+    ) -> Box<
+        dyn FnMut(Decimal, &[serde_json::Value], &dyn Fn(&str) -> Decimal) -> Option<Decimal>,
+    >,
+) {
+    replay3(
+        kind,
+        make,
+        |f, c, b, inp| f(c, b, inp).map(r20),
+        |v| opt(v).map(r20),
+    );
+}
+
+fn pair3(
+    kind: &str,
+    keys: [&'static str; 2],
+    make: impl Fn(
+        &serde_json::Value,
+    ) -> Box<
+        dyn FnMut(
+            Decimal,
+            &[serde_json::Value],
+            &dyn Fn(&str) -> Decimal,
+        ) -> Option<(Decimal, Decimal)>,
+    >,
+) {
+    let _ = keys;
+    replay3(
+        kind,
+        make,
+        |f, c, b, inp| f(c, b, inp).map(|(a, b)| (r20(a), r20(b))),
+        |v| (!v.is_null()).then(|| (r20(dec(&v[keys[0]])), r20(dec(&v[keys[1]])))),
+    );
+}
+
+fn triple3(
+    kind: &str,
+    make: impl Fn(
+        &serde_json::Value,
+    ) -> Box<
+        dyn FnMut(
+            Decimal,
+            &[serde_json::Value],
+            &dyn Fn(&str) -> Decimal,
+        ) -> Option<(Decimal, Decimal, Decimal)>,
+    >,
+) {
+    replay3(
+        kind,
+        make,
+        |f, c, b, inp| f(c, b, inp).map(|(a, b, d)| (r20(a), r20(b), r20(d))),
+        |v| (!v.is_null()).then(|| (r20(dec(&v["k"])), r20(dec(&v["d"])), r20(dec(&v["j"])))),
+    );
+}
+
+#[test]
+fn stoch_rsi_matches_python_golden() {
+    pair3("StochRsi", ["k", "d"], |p| {
+        let mut i = StochRsi::new(
+            p_usize(p, "rsi_length"),
+            p_usize(p, "stoch_length"),
+            p_usize(p, "k_smooth"),
+            p_usize(p, "d_smooth"),
+        );
+        Box::new(move |c, _, _| i.update(c).map(|v| (v.k, v.d)))
+    });
+}
+
+#[test]
+fn connors_rsi_matches_python_golden() {
+    scalar3("ConnorsRsi", |p| {
+        let mut i = ConnorsRsi::new(
+            p_usize(p, "rsi_length"),
+            p_usize(p, "streak_length"),
+            p_usize(p, "rank_length"),
+        );
+        Box::new(move |c, _, _| i.update(c))
+    });
+}
+
+#[test]
+fn tsi_matches_python_golden() {
+    pair3("Tsi", ["tsi", "signal"], |p| {
+        let mut i = Tsi::new(
+            p_usize(p, "long"),
+            p_usize(p, "short"),
+            p_usize(p, "signal"),
+        );
+        Box::new(move |c, _, _| i.update(c).map(|v| (v.tsi, v.signal)))
+    });
+}
+
+fn ma_kind(s: &str) -> KdjMa {
+    match s {
+        "sma" => KdjMa::Sma,
+        "ema" => KdjMa::Ema,
+        "rma" => KdjMa::Rma,
+        "wma" => KdjMa::Wma,
+        other => panic!("ma kind {other}"),
+    }
+}
+
+fn kdj_parity(kind: &str) {
+    triple3(kind, |p| {
+        let mut i = Kdj::new(
+            p_usize(p, "fastk"),
+            p_usize(p, "slowk"),
+            p_usize(p, "slowd"),
+            ma_kind(p["slowk_ma"].as_str().expect("ma")),
+            ma_kind(p["slowd_ma"].as_str().expect("ma")),
+        );
+        Box::new(move |_, b, _| {
+            i.update_hlc(dec(&b[1]), dec(&b[2]), dec(&b[3]))
+                .map(|v| (v.k, v.d, v.j))
+        })
+    });
+}
+
+#[test]
+fn kdj_matches_python_golden() {
+    kdj_parity("Kdj");
+}
+
+#[test]
+fn kdj_mixed_ma_matches_python_golden() {
+    kdj_parity("KdjMixed");
+}
+
+#[test]
+fn coppock_curve_matches_python_golden() {
+    scalar3("CoppockCurve", |p| {
+        let mut i = CoppockCurve::new(
+            p_usize(p, "wma_length"),
+            p_usize(p, "long_roc"),
+            p_usize(p, "short_roc"),
+        );
+        Box::new(move |c, _, _| i.update(c))
+    });
+}
+
+#[test]
+fn relative_vigor_index_matches_python_golden() {
+    pair3("RelativeVigorIndex", ["rvgi", "signal"], |p| {
+        let mut i = RelativeVigorIndex::new(p_usize(p, "length"));
+        Box::new(move |_, b, _| {
+            i.update_ohlc(dec(&b[0]), dec(&b[1]), dec(&b[2]), dec(&b[3]))
+                .map(|v| (v.rvgi, v.signal))
+        })
+    });
+}
+
+#[test]
+fn chande_kroll_stop_matches_python_golden() {
+    pair3("ChandeKrollStop", ["long_stop", "short_stop"], |p| {
+        let mut i = ChandeKrollStop::new(p_usize(p, "p"), dec(&p["x"]), p_usize(p, "q"));
+        Box::new(move |_, b, _| {
+            i.update_hlc(dec(&b[1]), dec(&b[2]), dec(&b[3]))
+                .map(|v| (v.long_stop, v.short_stop))
+        })
+    });
+}
+
+#[test]
+fn advance_decline_line_matches_python_golden() {
+    scalar3("AdvanceDeclineLine", |_| {
+        let mut i = AdvanceDeclineLine::new();
+        Box::new(move |_, _, inp| Some(i.update_pair(inp("advances"), inp("declines"))))
+    });
+}
+
+#[test]
+fn mcclellan_oscillator_matches_python_golden() {
+    scalar3("McClellanOscillator", |p| {
+        let mut i = McClellanOscillator::new(p_usize(p, "fast"), p_usize(p, "slow"));
+        Box::new(move |_, _, inp| Some(i.update_pair(inp("advances"), inp("declines"))))
+    });
+}
+
+#[test]
+fn trin_matches_python_golden() {
+    scalar3("Trin", |_| {
+        let mut i = Trin::new();
+        Box::new(move |_, _, inp| {
+            Some(i.update_breadth(
+                inp("advances"),
+                inp("declines"),
+                inp("adv_volume"),
+                inp("dec_volume"),
+            ))
+        })
+    });
+}
+
+#[test]
+fn updown_volume_ratio_matches_python_golden() {
+    scalar3("UpDownVolumeRatio", |_| {
+        let mut i = UpDownVolumeRatio::new();
+        Box::new(move |_, _, inp| Some(i.update_pair(inp("adv_volume"), inp("dec_volume"))))
+    });
+}
+
+#[test]
+fn put_call_ratio_matches_python_golden() {
+    scalar3("PutCallRatio", |p| {
+        let mut i = PutCallRatio::new(p_usize(p, "smoothing"));
+        Box::new(move |_, _, inp| i.update_pair(inp("put_volume"), inp("call_volume")))
     });
 }
