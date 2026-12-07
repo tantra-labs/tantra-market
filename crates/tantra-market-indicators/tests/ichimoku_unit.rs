@@ -53,3 +53,27 @@ fn reset_requires_a_fresh_warmup() {
     assert_eq!(ic.value(), None);
     assert_eq!(ic.update(&hlc(1.0, 0.0, 0.5)), None);
 }
+
+#[test]
+fn displaced_cloud_uses_spans_from_displacement_minus_one_bars_earlier() {
+    let mut ic = Ichimoku::with_displacement(1, 2, 3, 2).unwrap();
+    // highs 10,11,12,13 lows 0,1,2,3; window 3 full at bar 3.
+    assert_eq!(ic.update_hl(dec!(10), dec!(0)), None);
+    assert_eq!(ic.update_hl(dec!(11), dec!(1)), None);
+    // bar3: tenkan 7, kijun (12+1)/2... max(11,12)=12,min(1,2)=1 -> 6.5, span_a 6.75, span_b 6; spans not yet full
+    assert_eq!(ic.update_hl(dec!(12), dec!(2)), None);
+    let c = ic.update_hl(dec!(13), dec!(3)).unwrap();
+    assert_eq!(c.span_a, dec!(6.75));
+    assert_eq!(c.span_b, dec!(6));
+}
+
+#[test]
+fn displacement_one_is_undisplaced_and_zero_is_rejected() {
+    let mut ic = Ichimoku::with_displacement(2, 3, 4, 1).unwrap();
+    for i in 0..3 {
+        assert_eq!(ic.update_hl(Decimal::from(i + 2), Decimal::from(i)), None);
+    }
+    assert!(ic.update_hl(dec!(5), dec!(3)).is_some());
+    assert!(Ichimoku::with_displacement(2, 3, 4, 0).is_err());
+    assert!(Ichimoku::with_displacement(0, 3, 4, 1).is_err());
+}

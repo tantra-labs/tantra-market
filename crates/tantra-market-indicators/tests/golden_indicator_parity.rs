@@ -19,8 +19,8 @@ use tantra_market_indicators::{
 
 use tantra_market_indicators::{
     Alma, ChoppinessIndex, Correlation, FibonacciRetracement, FisherTransform,
-    HistoricalVolatility, HurstExponent, KlingerOscillator, Kst, LinearRegression, Mfi,
-    VolatilityStop, Vwap, WilliamsFractals,
+    HistoricalVolatility, HurstExponent, Ichimoku, KlingerOscillator, Kst, LinearRegression, Mfi,
+    PivotPoints, PivotStyle, VolatilityStop, Vwap, WilliamsFractals,
 };
 
 /// Parses a Python `Decimal` string. Python keeps 28 significant digits, so a fraction can carry
@@ -1260,4 +1260,99 @@ fn vwap_matches_python_golden() {
         }
     }
     assert_eq!(n, 5, "VWAP case count");
+}
+
+// ---- Batch 7 (root gap 0016): Ichimoku displaced cloud / session PivotPoints ----
+
+#[test]
+fn ichimoku_matches_python_golden() {
+    let doc = doc();
+    let mut n = 0;
+    for c in doc["cases"].as_array().expect("cases") {
+        if c["indicator"] != "Ichimoku" {
+            continue;
+        }
+        n += 1;
+        let p = &c["params"];
+        let mut ind = Ichimoku::with_displacement(
+            p_usize(p, "tenkan"),
+            p_usize(p, "kijun"),
+            p_usize(p, "senkou_b"),
+            p_usize(p, "displacement"),
+        )
+        .expect("ichimoku");
+        let name = c["case"].as_str().expect("case");
+        let bars = c["bars"].as_array().expect("bars");
+        let values = c["values"].as_array().expect("values");
+        for (i, v) in values.iter().enumerate() {
+            let b = bars[i].as_array().expect("row");
+            let got = ind.update_hl(dec(&b[1]), dec(&b[2]));
+            match (got, v.is_null()) {
+                (None, true) => {}
+                (Some(g), false) => {
+                    let want = keys(v, &["span_a", "span_b"]);
+                    assert!(
+                        flat_eq(&[g.span_a, g.span_b], &want, None),
+                        "Ichimoku {p} case {name} row {i}: rust {g:?} vs python {want:?}"
+                    );
+                }
+                (g, _) => panic!("Ichimoku {p} case {name} row {i}: presence mismatch {g:?}"),
+            }
+        }
+    }
+    assert_eq!(n, 20, "Ichimoku case count");
+}
+
+#[test]
+fn pivot_points_match_python_golden() {
+    let doc = doc();
+    let mut n = 0;
+    for c in doc["cases"].as_array().expect("cases") {
+        if c["indicator"] != "PivotPoints" {
+            continue;
+        }
+        n += 1;
+        let style = match c["params"]["mode"].as_str().expect("mode") {
+            "standard" => PivotStyle::Classic,
+            "fibonacci" => PivotStyle::Fibonacci,
+            "camarilla" => PivotStyle::Camarilla,
+            "woodie" => PivotStyle::Woodie,
+            other => panic!("unknown pivot mode {other}"),
+        };
+        let mut ind = PivotPoints::new(style);
+        let name = c["case"].as_str().expect("case");
+        let bars = c["bars"].as_array().expect("bars");
+        let tss = c["timestamps"].as_array().expect("timestamps");
+        let values = c["values"].as_array().expect("values");
+        for (i, v) in values.iter().enumerate() {
+            let b = bars[i].as_array().expect("row");
+            let got = ind.update_hlc_ts(
+                dec(&b[1]),
+                dec(&b[2]),
+                dec(&b[3]),
+                tss[i].as_i64().expect("ts"),
+            );
+            match (got, v.is_null()) {
+                (None, true) => {}
+                (Some(g), false) => {
+                    let want = keys(v, &["pp", "r1", "r2", "r3", "s1", "s2", "s3"]);
+                    let have = [
+                        g.pivot,
+                        g.r1,
+                        g.r2,
+                        g.r3.unwrap_or(Decimal::MAX),
+                        g.s1,
+                        g.s2,
+                        g.s3.unwrap_or(Decimal::MAX),
+                    ];
+                    assert!(
+                        flat_eq(&have, &want, None),
+                        "Pivot {style:?} case {name} row {i}: rust {g:?} vs python {want:?}"
+                    );
+                }
+                (g, _) => panic!("Pivot {style:?} case {name} row {i}: presence mismatch {g:?}"),
+            }
+        }
+    }
+    assert_eq!(n, 20, "PivotPoints case count");
 }

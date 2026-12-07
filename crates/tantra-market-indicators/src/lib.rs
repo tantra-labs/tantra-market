@@ -136,7 +136,7 @@ pub use gamma_profile::{GammaInput, GammaProfile, GammaProfileValue, StrikeGamma
 pub use historical_volatility::HistoricalVolatility;
 pub use hull_ma::HullMa;
 pub use hurst_exponent::HurstExponent;
-pub use ichimoku::{Ichimoku, IchimokuValue};
+pub use ichimoku::{Ichimoku, IchimokuCloud, IchimokuValue};
 pub use indicator::{Indicator, ParamError};
 pub use kama::Kama;
 pub use kdj::{Kdj, KdjMa, KdjValue};
