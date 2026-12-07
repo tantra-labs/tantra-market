@@ -44,3 +44,9 @@ fn reset_requires_a_fresh_triple_seed() {
     assert_eq!(t.value(), None);
     assert_eq!(feed(&mut t, &[dec!(5), dec!(10)]), [None, Some(dec!(100))]);
 }
+
+#[test]
+fn try_new_rejects_zero_period() {
+    assert!(Trix::try_new(0).is_err());
+    assert_eq!(Trix::try_new(4).map(|t| t.period()), Ok(4));
+}

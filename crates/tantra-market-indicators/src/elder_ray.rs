@@ -3,7 +3,7 @@
 use rust_decimal::Decimal;
 
 use crate::ema::Ema;
-use crate::indicator::Indicator;
+use crate::indicator::{Indicator, ParamError};
 
 /// The two Elder Ray lines, computed in `Decimal`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,9 +29,21 @@ pub struct ElderRay {
 impl ElderRay {
     /// Creates an Elder Ray with the given EMA period.
     ///
+    /// # Errors
+    ///
+    /// [`ParamError`] if `period` is zero.
+    pub fn try_new(period: usize) -> Result<Self, ParamError> {
+        if period == 0 {
+            return Err(ParamError("Elder Ray period must be positive"));
+        }
+        Ok(Self::new(period))
+    }
+
+    /// Creates an Elder Ray with the given EMA period.
+    ///
     /// # Panics
     ///
-    /// Panics if `period` is zero.
+    /// Panics if `period` is zero (use [`ElderRay::try_new`] to handle it).
     pub fn new(period: usize) -> Self {
         assert!(period > 0, "Elder Ray period must be positive");
         Self {

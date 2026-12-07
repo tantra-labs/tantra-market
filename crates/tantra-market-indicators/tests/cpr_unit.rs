@@ -36,3 +36,15 @@ fn reset_clears_all_cpr_levels() {
     assert_eq!(cpr.tc(), None);
     assert_eq!(cpr.width(), None);
 }
+
+#[test]
+fn width_is_absolute_and_update_hlc_returns_all_levels() {
+    let mut cpr = Cpr::new();
+    // H=130, L=100, C=100 -> Pivot = 110, BC = 115, TC = 105: TC < BC, width is |TC - BC| = 10.
+    let v = cpr.update_hlc(dec!(130), dec!(100), dec!(100));
+    assert_eq!(v.pivot, dec!(110));
+    assert_eq!(v.bc, dec!(115));
+    assert_eq!(v.tc, dec!(105));
+    assert_eq!(v.width, dec!(10));
+    assert_eq!(cpr.width(), Some(dec!(10)));
+}

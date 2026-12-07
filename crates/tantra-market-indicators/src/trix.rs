@@ -1,17 +1,17 @@
 //! TRIX: triple-smoothed exponential moving average, as a percentage change.
 
 use rust_decimal::Decimal;
-use rust_decimal::prelude::ToPrimitive;
 
 use crate::ema::Ema;
-use crate::indicator::Indicator;
+use crate::indicator::{Indicator, ParamError};
 
 /// TRIX, computed in `Decimal`.
 ///
 /// `100 * (ema3 − ema3_prev) / ema3_prev`, where `ema3` is an EMA of an EMA of
-/// an EMA of price, all over the same `period`. The first value appears once
-/// all three EMAs have primed (`3 * period − 2` inputs) *and* a second `ema3`
-/// exists to form the percentage change (`3 * period − 1` inputs).
+/// an EMA of price, all over the same `period`. Every EMA is first-value
+/// seeded, so `ema3` exists from the first input and the first TRIX value
+/// appears on the second input (the first percentage change). A zero previous
+/// `ema3` yields `0`.
 #[derive(Clone, Debug)]
 pub struct Trix {
     ema1: Ema,
@@ -24,9 +24,21 @@ pub struct Trix {
 impl Trix {
     /// Creates a TRIX over `period`.
     ///
+    /// # Errors
+    ///
+    /// [`ParamError`] if `period` is zero.
+    pub fn try_new(period: usize) -> Result<Self, ParamError> {
+        if period == 0 {
+            return Err(ParamError("TRIX period must be positive"));
+        }
+        Ok(Self::new(period))
+    }
+
+    /// Creates a TRIX over `period`.
+    ///
     /// # Panics
     ///
-    /// Panics if `period` is zero.
+    /// Panics if `period` is zero (use [`Trix::try_new`] to handle it).
     pub fn new(period: usize) -> Self {
         assert!(period > 0, "TRIX period must be positive");
         Self {
@@ -41,15 +53,6 @@ impl Trix {
     /// Returns the configured period.
     pub fn period(&self) -> usize {
         self.ema1.period()
-    }
-
-    /// `f64` presentation shim over [`Indicator::update`].
-    ///
-    /// For chart presentation surfaces only; financial math must use the `Decimal` input.
-    /// Non-finite inputs return `None` without mutating state.
-    pub fn update_f64(&mut self, price: f64) -> Option<f64> {
-        let p = Decimal::try_from(price).ok()?;
-        self.update(p).and_then(|v| v.to_f64())
     }
 }
 

@@ -22,6 +22,7 @@ use tantra_market_indicators::{
     HistoricalVolatility, HurstExponent, Ichimoku, KlingerOscillator, Kst, LinearRegression, Mfi,
     PivotPoints, PivotStyle, VolatilityStop, Vwap, WilliamsFractals,
 };
+use tantra_market_indicators::{Cpr, ElderRay, MassIndex, Trix};
 
 /// Parses a Python `Decimal` string. Python keeps 28 significant digits, so a fraction can carry
 /// 29 decimal places (beyond `rust_decimal`'s 28) and tiny zeros print as `0E-25`; the extra
@@ -990,6 +991,18 @@ fn replay4<I>(
     step: impl Fn(&mut I, Decimal, &[serde_json::Value], Decimal, Decimal) -> Option<Vec<Decimal>>,
     want: impl Fn(&serde_json::Value) -> Vec<Decimal>,
 ) {
+    replay_n(kind, tol, 5, make, step, want);
+}
+
+/// [`replay4`] with an explicit expected case count (kinds with several parameter sets).
+fn replay_n<I>(
+    kind: &str,
+    tol: Option<Decimal>,
+    expected: usize,
+    make: impl Fn(&serde_json::Value) -> I,
+    step: impl Fn(&mut I, Decimal, &[serde_json::Value], Decimal, Decimal) -> Option<Vec<Decimal>>,
+    want: impl Fn(&serde_json::Value) -> Vec<Decimal>,
+) {
     let doc = doc();
     let mut n = 0;
     for c in doc["cases"].as_array().expect("cases") {
@@ -1027,7 +1040,7 @@ fn replay4<I>(
             );
         }
     }
-    assert_eq!(n, 5, "{kind} case count");
+    assert_eq!(n, expected, "{kind} case count");
 }
 
 fn b4_tol() -> Option<Decimal> {
@@ -1355,4 +1368,60 @@ fn pivot_points_match_python_golden() {
         }
     }
     assert_eq!(n, 20, "PivotPoints case count");
+}
+
+// ---- Batch 8 (root gap 0016): Trix / MassIndex / ElderRay / Cpr (Rust semantics are the reference) ----
+
+#[test]
+fn trix_matches_python_golden() {
+    replay_n(
+        "Trix",
+        b4_tol(),
+        10,
+        |p| Trix::try_new(p_usize(p, "period")).expect("trix"),
+        |i, c, _, _, _| i.update(c).map(|v| vec![v]),
+        one,
+    );
+}
+
+#[test]
+fn mass_index_matches_python_golden() {
+    replay_n(
+        "MassIndex",
+        b4_tol(),
+        10,
+        |p| MassIndex::try_new(p_usize(p, "period")).expect("mass index"),
+        |i, _, b, _, _| i.update_hl(dec(&b[1]), dec(&b[2])).map(|v| vec![v]),
+        one,
+    );
+}
+
+#[test]
+fn elder_ray_matches_python_golden() {
+    replay_n(
+        "ElderRay",
+        b4_tol(),
+        10,
+        |p| ElderRay::try_new(p_usize(p, "period")).expect("elder ray"),
+        |i, _, b, _, _| {
+            i.update_hlc(dec(&b[1]), dec(&b[2]), dec(&b[3]))
+                .map(|v| vec![v.bull_power, v.bear_power])
+        },
+        |v| keys(v, &["bull_power", "bear_power"]),
+    );
+}
+
+#[test]
+fn cpr_matches_python_golden() {
+    replay_n(
+        "Cpr",
+        b4_tol(),
+        5,
+        |_| Cpr::new(),
+        |i, _, b, _, _| {
+            let v = i.update_hlc(dec(&b[1]), dec(&b[2]), dec(&b[3]));
+            Some(vec![v.pivot, v.bc, v.tc, v.width])
+        },
+        |v| keys(v, &["pivot", "bc", "tc", "width"]),
+    );
 }

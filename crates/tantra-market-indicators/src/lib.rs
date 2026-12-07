@@ -123,7 +123,7 @@ pub use cmo::Cmo;
 pub use connors_rsi::ConnorsRsi;
 pub use coppock_curve::CoppockCurve;
 pub use correlation::Correlation;
-pub use cpr::Cpr;
+pub use cpr::{Cpr, CprValue};
 pub use dema::Dema;
 pub use donchian::{Donchian, DonchianValue};
 pub use elder_ray::{ElderRay, ElderRayValue};

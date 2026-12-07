@@ -5,14 +5,15 @@ use std::collections::VecDeque;
 use rust_decimal::Decimal;
 
 use crate::ema::Ema;
-use crate::indicator::Indicator;
+use crate::indicator::{Indicator, ParamError};
 
 /// Mass Index, computed in `Decimal`.
 ///
 /// `Σᵢ ratio[i]` over the last `period` ratios, where
 /// `ratio = EMA(9, range) / EMA(9, EMA(9, range))` and `range = high − low`.
-/// The first value appears after `period` ratios have accumulated (each ratio
-/// needs its own 9- and 18-bar EMA warmup). A value above `27` is the classic
+/// Both EMAs are first-value seeded, so a ratio exists from the first bar and
+/// the first value appears on bar `period` (a zero denominator yields a ratio
+/// of `0`). A value above `27` is the classic
 /// "reversal bulge" signal.
 #[derive(Clone, Debug)]
 pub struct MassIndex {
@@ -26,9 +27,21 @@ pub struct MassIndex {
 impl MassIndex {
     /// Creates a Mass Index over `period` ratios.
     ///
+    /// # Errors
+    ///
+    /// [`ParamError`] if `period` is zero.
+    pub fn try_new(period: usize) -> Result<Self, ParamError> {
+        if period == 0 {
+            return Err(ParamError("Mass Index period must be positive"));
+        }
+        Ok(Self::new(period))
+    }
+
+    /// Creates a Mass Index over `period` ratios.
+    ///
     /// # Panics
     ///
-    /// Panics if `period` is zero.
+    /// Panics if `period` is zero (use [`MassIndex::try_new`] to handle it).
     pub fn new(period: usize) -> Self {
         assert!(period > 0, "Mass Index period must be positive");
         Self {

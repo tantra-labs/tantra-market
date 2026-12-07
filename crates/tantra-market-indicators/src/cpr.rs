@@ -9,13 +9,27 @@
 //! Pivot = (High + Low + Close) / 3
 //! BC (Bottom Central Pivot) = (High + Low) / 2
 //! TC (Top Central Pivot) = 2 * Pivot - BC
-//! CPR Width = TC - BC
+//! CPR Width = |TC - BC|
 //! ```
 
 use rust_decimal::Decimal;
 use tantra_core::Bar;
 
 use crate::indicator::Indicator;
+
+/// The four CPR levels, computed in `Decimal`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CprValue {
+    /// `(high + low + close) / 3`.
+    pub pivot: Decimal,
+    /// `(high + low) / 2`.
+    pub bc: Decimal,
+    /// `2 * pivot - bc`.
+    pub tc: Decimal,
+    /// `|tc - bc|` (never negative).
+    pub width: Decimal,
+}
 
 /// Central Pivot Range (CPR) indicator, computed in `Decimal`.
 ///
@@ -42,6 +56,25 @@ impl Cpr {
         }
     }
 
+    /// Feeds one set of raw `Decimal` `high`/`low`/`close` (the reference period's H/L/C) and
+    /// returns all four levels. Stateless per call: the levels come from the inputs of this call.
+    pub fn update_hlc(&mut self, high: Decimal, low: Decimal, close: Decimal) -> CprValue {
+        let pivot = (high + low + close) / Decimal::from(3);
+        let bc = (high + low) / Decimal::TWO;
+        let tc = Decimal::TWO * pivot - bc;
+        let width = (tc - bc).abs();
+        self.pivot = Some(pivot);
+        self.bc = Some(bc);
+        self.tc = Some(tc);
+        self.width = Some(width);
+        CprValue {
+            pivot,
+            bc,
+            tc,
+            width,
+        }
+    }
+
     /// Returns the current pivot value.
     pub fn pivot(&self) -> Option<Decimal> {
         self.pivot
@@ -57,7 +90,7 @@ impl Cpr {
         self.tc
     }
 
-    /// Returns the CPR width (TC - BC).
+    /// Returns the CPR width (`|TC - BC|`).
     pub fn width(&self) -> Option<Decimal> {
         self.width
     }
@@ -74,22 +107,10 @@ impl Indicator for Cpr {
     type Output = Decimal;
 
     fn update(&mut self, bar: &Bar) -> Option<Decimal> {
-        let high = bar.high.value();
-        let low = bar.low.value();
-        let close = bar.close.value();
-
-        let three = Decimal::from(3);
-        let pivot = (high + low + close) / three;
-        let bc = (high + low) / Decimal::TWO;
-        let tc = Decimal::TWO * pivot - bc;
-        let width = tc - bc;
-
-        self.pivot = Some(pivot);
-        self.bc = Some(bc);
-        self.tc = Some(tc);
-        self.width = Some(width);
-
-        Some(pivot)
+        Some(
+            self.update_hlc(bar.high.value(), bar.low.value(), bar.close.value())
+                .pivot,
+        )
     }
 
     fn value(&self) -> Option<Decimal> {
