@@ -54,3 +54,29 @@ fn reset_clears_both_the_ema_and_the_atr() {
     assert_eq!(k.value(), None);
     assert_eq!(k.update(&hlc(10.0, 8.0, 9.0)), None);
 }
+
+#[test]
+fn with_periods_rejects_bad_params() {
+    assert!(KeltnerChannels::with_periods(0, 5, dec!(2)).is_err());
+    assert!(KeltnerChannels::with_periods(5, 0, dec!(2)).is_err());
+    assert!(KeltnerChannels::with_periods(5, 5, dec!(-1)).is_err());
+    assert!(KeltnerChannels::with_periods(5, 3, dec!(0)).is_ok());
+}
+
+#[test]
+fn with_periods_equal_periods_matches_new() {
+    let mut a = KeltnerChannels::new(3, dec!(2));
+    let mut b = KeltnerChannels::with_periods(3, 3, dec!(2)).unwrap();
+    for i in 0..8 {
+        let x = 10.0 + f64::from(i);
+        let bar = hlc(x + 2.0, x - 1.0, x);
+        assert_eq!(a.update(&bar), b.update(&bar));
+    }
+}
+
+#[test]
+fn with_periods_uses_independent_atr_period() {
+    // ATR(1) warms up on bar 1 while the EMA yields from bar 1: first value on bar 1.
+    let mut k = KeltnerChannels::with_periods(5, 1, dec!(2)).unwrap();
+    assert!(k.update(&hlc(10.0, 8.0, 9.0)).is_some());
+}

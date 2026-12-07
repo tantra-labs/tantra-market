@@ -4,7 +4,7 @@ use rust_decimal::Decimal;
 
 use crate::atr::Atr;
 use crate::ema::Ema;
-use crate::indicator::Indicator;
+use crate::indicator::{Indicator, ParamError};
 
 /// The three Keltner lines, computed in `Decimal`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +44,32 @@ impl KeltnerChannels {
             atr: Atr::new(period),
             last: None,
         }
+    }
+
+    /// Fallible constructor with independent EMA and ATR periods.
+    ///
+    /// `with_periods(p, p, mult)` is equivalent to [`KeltnerChannels::new`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParamError`] if either period is zero or `mult` is negative.
+    pub fn with_periods(
+        ema_period: usize,
+        atr_period: usize,
+        mult: Decimal,
+    ) -> Result<Self, ParamError> {
+        if ema_period == 0 || atr_period == 0 {
+            return Err(ParamError("Keltner periods must be positive"));
+        }
+        if mult < Decimal::ZERO {
+            return Err(ParamError("Keltner mult must be non-negative"));
+        }
+        Ok(Self {
+            mult,
+            ema: Ema::new(ema_period),
+            atr: Atr::new(atr_period),
+            last: None,
+        })
     }
 
     /// Returns the configured ATR multiplier.
