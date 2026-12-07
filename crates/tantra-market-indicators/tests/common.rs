@@ -25,6 +25,7 @@ pub fn dec_f64(v: f64) -> Decimal {
 pub fn hlc_dec(high: Decimal, low: Decimal, close: Decimal) -> Bar {
     Bar {
         instrument: any_instrument(),
+        interval: tantra_core::Timeframe::M1,
         open: Price::try_new(close).unwrap(),
         high: Price::try_new(high).unwrap(),
         low: Price::try_new(low).unwrap(),
@@ -38,6 +39,7 @@ pub fn hlc_dec(high: Decimal, low: Decimal, close: Decimal) -> Bar {
 pub fn hlcv_dec(high: Decimal, low: Decimal, close: Decimal, volume: Decimal) -> Bar {
     Bar {
         instrument: any_instrument(),
+        interval: tantra_core::Timeframe::M1,
         open: Price::try_new(close).unwrap(),
         high: Price::try_new(high).unwrap(),
         low: Price::try_new(low).unwrap(),

@@ -31,6 +31,7 @@ pub struct DonchianValue {
 /// fn bar(h: i64, l: i64) -> Bar {
 ///     Bar {
 ///         instrument: InstrumentId::try_new(Exchange::Nse, "X").unwrap(),
+///         interval: tantra_core::Timeframe::M1,
 ///         open: Price::try_new(Decimal::from(l)).unwrap(),
 ///         high: Price::try_new(Decimal::from(h)).unwrap(),
 ///         low: Price::try_new(Decimal::from(l)).unwrap(),

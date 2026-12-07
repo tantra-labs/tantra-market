@@ -34,6 +34,7 @@ pub fn bars(closes: &[f64], volumes: &[f64]) -> Vec<Bar> {
             let ts = start_ts + Duration::minutes(i as i64);
             Bar {
                 instrument: id.clone(),
+                interval: tantra_core::Timeframe::M1,
                 open: price(c),
                 high: price(c),
                 low: price(c),
@@ -60,6 +61,7 @@ pub fn bars_ohlcv(
             let ts = start_ts + Duration::minutes(i as i64);
             Bar {
                 instrument: id.clone(),
+                interval: tantra_core::Timeframe::M1,
                 open: price(open[i]),
                 high: price(high[i]),
                 low: price(low[i]),
@@ -88,6 +90,7 @@ pub fn bars_at_days(
             let ts = start_ts + Duration::days(days[i] as i64) + Duration::minutes(i as i64);
             Bar {
                 instrument: id.clone(),
+                interval: tantra_core::Timeframe::M1,
                 open: price(open[i]),
                 high: price(high[i]),
                 low: price(low[i]),

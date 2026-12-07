@@ -23,6 +23,7 @@ fn bar(open: Decimal, high: Decimal, low: Decimal, close: Decimal, day: u32, min
         + chrono::Duration::minutes(minute as i64);
     Bar {
         instrument: InstrumentId::try_new(Exchange::Nse, "X").unwrap(),
+        interval: tantra_core::Timeframe::M1,
         open: Price::try_new(open).unwrap(),
         high: Price::try_new(high).unwrap(),
         low: Price::try_new(low).unwrap(),

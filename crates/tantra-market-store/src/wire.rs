@@ -151,6 +151,25 @@ impl BarSpecification {
     pub fn price_type(&self) -> PriceType {
         self.price_type
     }
+
+    /// Maps this specification onto a canonical [`tantra_core::Timeframe`], or `None` if the
+    /// (aggregation, step) pair has no canonical equivalent.
+    pub fn timeframe(&self) -> Option<tantra_core::Timeframe> {
+        use tantra_core::Timeframe as T;
+        match (self.aggregation, self.step) {
+            (BarAggregation::Minute, 1) => Some(T::M1),
+            (BarAggregation::Minute, 5) => Some(T::M5),
+            (BarAggregation::Minute, 15) => Some(T::M15),
+            (BarAggregation::Minute, 30) => Some(T::M30),
+            (BarAggregation::Minute, 60) | (BarAggregation::Hour, 1) => Some(T::H1),
+            (BarAggregation::Minute, 120) | (BarAggregation::Hour, 2) => Some(T::H2),
+            (BarAggregation::Minute, 240) | (BarAggregation::Hour, 4) => Some(T::H4),
+            (BarAggregation::Day, 1) => Some(T::D1),
+            (BarAggregation::Week, 1) => Some(T::W1),
+            (BarAggregation::Month, 1) => Some(T::Month1),
+            _ => None,
+        }
+    }
 }
 
 /// An instrument paired with the bar specification its bars are built at.

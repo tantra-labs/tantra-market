@@ -25,6 +25,7 @@ fn make_bar(o: u32, h: u32, l: u32, c: u32, day: u32, minute: u32) -> Bar {
         + chrono::Duration::minutes(minute as i64);
     Bar {
         instrument: InstrumentId::try_new(Exchange::Nse, "X").unwrap(),
+        interval: tantra_core::Timeframe::M1,
         open: Price::try_new(Decimal::from(o)).unwrap(),
         high: Price::try_new(Decimal::from(h)).unwrap(),
         low: Price::try_new(Decimal::from(l)).unwrap(),

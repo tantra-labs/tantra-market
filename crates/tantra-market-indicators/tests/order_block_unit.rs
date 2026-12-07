@@ -16,6 +16,7 @@ fn dec(s: &str) -> Decimal {
 fn bar(open: i32, high: i32, low: i32, close: i32) -> Bar {
     Bar {
         instrument: InstrumentId::try_new(Exchange::Nse, "X").unwrap(),
+        interval: tantra_core::Timeframe::M1,
         open: Price::try_new(Decimal::from(open)).unwrap(),
         high: Price::try_new(Decimal::from(high)).unwrap(),
         low: Price::try_new(Decimal::from(low)).unwrap(),

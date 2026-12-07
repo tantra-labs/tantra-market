@@ -24,6 +24,7 @@
 //!         let ts = chrono::DateTime::from_timestamp_nanos((i as i64) * 86_400_000_000_000);
 //!         Bar {
 //!             instrument: id.clone(),
+//!             interval: tantra_core::Timeframe::M1,
 //!             open: px,
 //!             high: Price::try_new(Decimal::from(101 + i)).unwrap(),
 //!             low: Price::try_new(Decimal::from(99 + i)).unwrap(),

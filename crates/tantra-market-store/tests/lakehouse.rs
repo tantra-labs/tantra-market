@@ -255,6 +255,7 @@ fn bars_round_trip_across_month_partitions() {
         close: px(close),
         volume: qty(12345),
         timestamp: Utc.with_ymd_and_hms(y, m, day, 10, 0, 0).unwrap(),
+        interval: Timeframe::D1,
     };
     let bars = vec![
         bar(2026, 9, 30, "101"),
@@ -277,11 +278,30 @@ fn bars_round_trip_across_month_partitions() {
     };
     let got = lake.read_bars(&req).unwrap();
     assert_eq!(got, bars[..2], "inclusive window across a month boundary");
+    assert!(got.iter().all(|b| b.interval == Timeframe::D1));
     let other_tf = BarRequest {
         timeframe: Timeframe::M1,
         ..req
     };
     assert!(lake.read_bars(&other_tf).unwrap().is_empty());
+}
+
+#[test]
+fn write_bars_rejects_interval_mismatch() {
+    let tmp = TempDir::new("bars-mismatch");
+    let lake = Lakehouse::new(&tmp.0);
+    let bar = Bar {
+        instrument: infy(),
+        open: px("100"),
+        high: px("101"),
+        low: px("99"),
+        close: px("100"),
+        volume: qty(1),
+        timestamp: at(0),
+        interval: Timeframe::M5,
+    };
+    let err = lake.write_bars(Timeframe::D1, &[bar]).unwrap_err();
+    assert!(err.to_string().contains("does not match"), "{err}");
 }
 
 #[test]

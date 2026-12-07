@@ -31,6 +31,10 @@ pub fn decimal_from_f64(v: f64) -> Option<Decimal> {
 }
 
 /// Converts a legacy bar to a canonical [`Bar`] (timestamp = `ts_event`).
+///
+/// The interval is derived from the bar's specification; bars whose specification has no
+/// canonical [`Timeframe`] (e.g. second bars, odd steps) yield `None` and are skipped by
+/// [`bars_to_canonical`].
 pub fn bar_to_canonical(bar: &wire::Bar) -> Option<Bar> {
     Some(Bar {
         instrument: bar.bar_type().instrument_id().clone(),
@@ -40,6 +44,7 @@ pub fn bar_to_canonical(bar: &wire::Bar) -> Option<Bar> {
         close: Price::try_new(decimal_from_f64(bar.close())?).ok()?,
         volume: Quantity::try_new(decimal_from_f64(bar.volume())?).ok()?,
         timestamp: bar.ts_event().to_datetime(),
+        interval: bar.bar_type().spec().timeframe()?,
     })
 }
 

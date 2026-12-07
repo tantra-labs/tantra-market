@@ -18,6 +18,7 @@ fn dec(s: &str) -> Decimal {
 fn make_bar(open: &str, high: &str, low: &str, close: &str, volume: u64, day_idx: i64) -> Bar {
     Bar {
         instrument: InstrumentId::try_new(Exchange::Nse, "X").unwrap(),
+        interval: tantra_core::Timeframe::D1,
         open: Price::try_new(dec(open)).unwrap(),
         high: Price::try_new(dec(high)).unwrap(),
         low: Price::try_new(dec(low)).unwrap(),

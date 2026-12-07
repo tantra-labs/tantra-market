@@ -21,6 +21,7 @@ at the workspace root for cross-repo visibility.
 | [0019](0019-mcx-agri-commodity-fee-class.md) | MCX agricultural commodities priced at non-agri rates (CTT, ₹10/cr SEBI fee, non-agri MCX charge): `FeeEstimateRequest` has no commodity class (low; follow-up to gap `0018`) | `crates/tantra-market-finance`, `tantra-core` `FeeEstimateRequest` |
 | [0020](0020-options-intraday-oi-timeseries-and-futures-buildup-projections.md) | Missing minute-level option-chain OI/straddle timeseries reader and 50-session futures buildup/cycle projections (`Options Lab` & `Futures Lab`, medium) | `crates/tantra-market-store`, `crates/tantra-market-indicators` |
 | [0021](0021-snapshot-rest-quote-rate-limit.md) | Snapshot REST quote calls not rate-limited per broker; `RateLimited { retry_after }` not waited on (low; split from 0016) | `crates/tantra-market-{core,dhan,zerodha}` |
+| [0022](0022-aggregator-bar-timestamp-is-close-not-open.md) | `SessionBarAggregator` stamps aggregated bars with close time; core v18 `Bar.timestamp` is the open time (medium) | `crates/tantra-market-finance` (`aggregator`) |
 
 ## Closed gaps
 

@@ -52,6 +52,7 @@ fn bars(series: &Value, step_seconds: u64) -> Vec<Bar> {
             let ts = chrono::DateTime::from_timestamp_nanos(nanos);
             Bar {
                 instrument: id.clone(),
+                interval: tantra_core::Timeframe::M1,
                 open: Price::try_new(Decimal::from_f64(open[i]).unwrap_or_default()).unwrap(),
                 high: Price::try_new(Decimal::from_f64(high[i]).unwrap_or_default()).unwrap(),
                 low: Price::try_new(Decimal::from_f64(low[i]).unwrap_or_default()).unwrap(),

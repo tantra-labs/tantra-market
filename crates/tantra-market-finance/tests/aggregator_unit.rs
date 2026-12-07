@@ -3,11 +3,14 @@
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
-use tantra_core::{Bar, Exchange, InstrumentId, Price, Quantity};
+use tantra_core::{Bar, Exchange, InstrumentId, Price, Quantity, Timeframe};
 
-use tantra_market_finance::aggregator::{BarAggregation, BarSpecification, SessionBarAggregator};
+use tantra_market_finance::aggregator::{
+    AggregatorError, BarAggregation, BarSpecification, SessionBarAggregator,
+};
 use tantra_market_finance::calendar::{MarketCalendar, Session};
 
+#[derive(Debug)]
 struct MockCalendar;
 
 impl MarketCalendar for MockCalendar {
@@ -41,6 +44,7 @@ fn bar_at(
         close: Price::try_new(Decimal::from_f64(close).unwrap()).unwrap(),
         volume: Quantity::try_new(Decimal::from_f64(vol).unwrap()).unwrap(),
         timestamp: dt.and_utc(),
+        interval: Timeframe::M1,
     }
 }
 
@@ -48,7 +52,7 @@ fn bar_at(
 fn htf_bar_only_when_complete() {
     let calendar = MockCalendar;
     let target_spec = BarSpecification::new(1, BarAggregation::Day);
-    let mut aggregator = SessionBarAggregator::new(calendar, target_spec);
+    let mut aggregator = SessionBarAggregator::new(calendar, target_spec).expect("supported spec");
 
     let date = NaiveDate::from_ymd_opt(2026, 5, 10).unwrap();
 
@@ -94,7 +98,7 @@ fn htf_bar_only_when_complete() {
 fn htf_bar_emitted_on_next_session_arrival() {
     let calendar = MockCalendar;
     let target_spec = BarSpecification::new(1, BarAggregation::Day);
-    let mut aggregator = SessionBarAggregator::new(calendar, target_spec);
+    let mut aggregator = SessionBarAggregator::new(calendar, target_spec).expect("supported spec");
 
     let day1 = NaiveDate::from_ymd_opt(2026, 5, 10).unwrap();
     let dt1 = NaiveDateTime::new(day1, NaiveTime::from_hms_opt(9, 15, 0).unwrap());
@@ -111,4 +115,46 @@ fn htf_bar_emitted_on_next_session_arrival() {
     let htf = completed.unwrap();
     assert_eq!(htf.open, Price::try_new(Decimal::from(200)).unwrap());
     assert_eq!(htf.close, Price::try_new(Decimal::from(202)).unwrap());
+}
+
+#[test]
+fn emitted_bar_stamps_target_interval() {
+    let spec = BarSpecification::new(1, BarAggregation::Day);
+    let mut aggregator = SessionBarAggregator::new(MockCalendar, spec).expect("supported spec");
+    let date = NaiveDate::from_ymd_opt(2026, 5, 10).unwrap();
+    let open = NaiveDateTime::new(date, NaiveTime::from_hms_opt(9, 15, 0).unwrap());
+    assert_eq!(
+        aggregator.process(&bar_at("TCS", open, 1.0, 2.0, 1.0, 2.0, 10.0)),
+        None
+    );
+    let flushed = aggregator.flush();
+    assert_eq!(flushed.len(), 1);
+    assert_eq!(flushed[0].interval, Timeframe::D1);
+}
+
+#[test]
+fn specification_maps_to_timeframe() {
+    let tf = |step, agg| BarSpecification::new(step, agg).timeframe();
+    assert_eq!(tf(15, BarAggregation::Minute), Some(Timeframe::M15));
+    assert_eq!(tf(60, BarAggregation::Minute), Some(Timeframe::H1));
+    assert_eq!(tf(4, BarAggregation::Hour), Some(Timeframe::H4));
+    assert_eq!(tf(1, BarAggregation::Week), Some(Timeframe::W1));
+    assert_eq!(tf(1, BarAggregation::Month), Some(Timeframe::Month1));
+}
+
+#[test]
+fn unsupported_specification_is_rejected() {
+    for spec in [
+        BarSpecification::new(5, BarAggregation::Second),
+        BarSpecification::new(7, BarAggregation::Minute),
+    ] {
+        let err = SessionBarAggregator::new(MockCalendar, spec).expect_err("must reject");
+        assert_eq!(
+            err,
+            AggregatorError::UnsupportedSpecification {
+                aggregation: spec.aggregation(),
+                step: spec.step()
+            }
+        );
+    }
 }

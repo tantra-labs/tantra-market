@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Datelike, NaiveDateTime, NaiveTime, Timelike, Utc};
-use tantra_core::{Bar, InstrumentId, Price, Quantity};
+use tantra_core::{Bar, InstrumentId, Price, Quantity, Timeframe};
 
 use crate::calendar::MarketCalendar;
 
@@ -54,6 +54,36 @@ impl BarSpecification {
     pub fn step(&self) -> u32 {
         self.step
     }
+
+    /// Maps this specification onto a canonical [`Timeframe`], or `None` if unsupported.
+    pub fn timeframe(&self) -> Option<Timeframe> {
+        match (self.aggregation, self.step) {
+            (BarAggregation::Minute, 1) => Some(Timeframe::M1),
+            (BarAggregation::Minute, 5) => Some(Timeframe::M5),
+            (BarAggregation::Minute, 15) => Some(Timeframe::M15),
+            (BarAggregation::Minute, 30) => Some(Timeframe::M30),
+            (BarAggregation::Minute, 60) | (BarAggregation::Hour, 1) => Some(Timeframe::H1),
+            (BarAggregation::Minute, 120) | (BarAggregation::Hour, 2) => Some(Timeframe::H2),
+            (BarAggregation::Minute, 240) | (BarAggregation::Hour, 4) => Some(Timeframe::H4),
+            (BarAggregation::Day, 1) => Some(Timeframe::D1),
+            (BarAggregation::Week, 1) => Some(Timeframe::W1),
+            (BarAggregation::Month, 1) => Some(Timeframe::Month1),
+            _ => None,
+        }
+    }
+}
+
+/// Errors constructing a [`SessionBarAggregator`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AggregatorError {
+    /// The target specification has no canonical [`Timeframe`].
+    #[error("unsupported target bar specification: {step} x {aggregation:?}")]
+    UnsupportedSpecification {
+        /// Aggregation unit requested.
+        aggregation: BarAggregation,
+        /// Step count requested.
+        step: u32,
+    },
 }
 
 /// Bar type identifier combining instrument and specification.
@@ -132,7 +162,7 @@ impl BarAccumulator {
             Quantity::try_new(self.volume.value() + bar.volume.value()).unwrap_or(self.volume);
     }
 
-    fn to_bar(&self, instrument: &InstrumentId, _spec: BarSpecification) -> Bar {
+    fn to_bar(&self, instrument: &InstrumentId, interval: Timeframe) -> Bar {
         Bar {
             instrument: instrument.clone(),
             open: self.open,
@@ -140,7 +170,9 @@ impl BarAccumulator {
             low: self.low,
             close: self.close,
             volume: self.volume,
+            // Close time, not the core v18 open time: tantra-market/docs/gaps/0022-aggregator-bar-timestamp-is-close-not-open.md
             timestamp: self.ts_close_boundary,
+            interval,
         }
     }
 }
@@ -150,19 +182,31 @@ impl BarAccumulator {
 pub struct SessionBarAggregator<C: MarketCalendar> {
     calendar: C,
     target_spec: BarSpecification,
+    target_tf: Timeframe,
     input_spec: BarSpecification,
     accumulators: HashMap<InstrumentId, BarAccumulator>,
 }
 
 impl<C: MarketCalendar> SessionBarAggregator<C> {
     /// Creates a new aggregator with the given calendar and target bar specification.
-    pub fn new(calendar: C, target_spec: BarSpecification) -> Self {
-        Self {
+    ///
+    /// # Errors
+    /// [`AggregatorError::UnsupportedSpecification`] if `target_spec` has no [`Timeframe`].
+    pub fn new(calendar: C, target_spec: BarSpecification) -> Result<Self, AggregatorError> {
+        let target_tf =
+            target_spec
+                .timeframe()
+                .ok_or(AggregatorError::UnsupportedSpecification {
+                    aggregation: target_spec.aggregation,
+                    step: target_spec.step,
+                })?;
+        Ok(Self {
             calendar,
             target_spec,
+            target_tf,
             input_spec: BarSpecification::new(1, BarAggregation::Minute),
             accumulators: HashMap::new(),
-        }
+        })
     }
 
     /// Sets the input bar specification (defaults to 1-minute bars).
@@ -194,14 +238,14 @@ impl<C: MarketCalendar> SessionBarAggregator<C> {
             if acc.window_id == window_id {
                 acc.update(bar);
                 if is_window_terminal {
-                    Some(acc.to_bar(&instrument, self.target_spec))
+                    Some(acc.to_bar(&instrument, self.target_tf))
                 } else {
                     self.accumulators.insert(instrument, acc);
                     None
                 }
             } else {
                 // The incoming bar is in a later window: the previous window is complete!
-                let completed = acc.to_bar(&instrument, self.target_spec);
+                let completed = acc.to_bar(&instrument, self.target_tf);
                 let new_acc = BarAccumulator::new(bar, ts_close_boundary, window_id);
                 self.accumulators.insert(instrument, new_acc);
                 Some(completed)
@@ -209,7 +253,7 @@ impl<C: MarketCalendar> SessionBarAggregator<C> {
         } else {
             let acc = BarAccumulator::new(bar, ts_close_boundary, window_id);
             if is_window_terminal {
-                Some(acc.to_bar(&instrument, self.target_spec))
+                Some(acc.to_bar(&instrument, self.target_tf))
             } else {
                 self.accumulators.insert(instrument, acc);
                 None
@@ -221,14 +265,14 @@ impl<C: MarketCalendar> SessionBarAggregator<C> {
     pub fn flush_instrument(&mut self, instrument: &InstrumentId) -> Option<Bar> {
         self.accumulators
             .remove(instrument)
-            .map(|acc| acc.to_bar(instrument, self.target_spec))
+            .map(|acc| acc.to_bar(instrument, self.target_tf))
     }
 
     /// Flushes all active accumulators.
     pub fn flush(&mut self) -> Vec<Bar> {
         let mut bars = Vec::with_capacity(self.accumulators.len());
         for (instrument, acc) in self.accumulators.drain() {
-            bars.push(acc.to_bar(&instrument, self.target_spec));
+            bars.push(acc.to_bar(&instrument, self.target_tf));
         }
         bars
     }

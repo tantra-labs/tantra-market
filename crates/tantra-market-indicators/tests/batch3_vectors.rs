@@ -19,6 +19,7 @@ fn any_instrument() -> InstrumentId {
 fn bar(h: f64, l: f64, c: f64) -> Bar {
     Bar {
         instrument: any_instrument(),
+        interval: tantra_core::Timeframe::M1,
         open: Price::try_new(Decimal::from_f64_retain(c).unwrap_or_default()).unwrap(),
         high: Price::try_new(Decimal::from_f64_retain(h).unwrap_or_default()).unwrap(),
         low: Price::try_new(Decimal::from_f64_retain(l).unwrap_or_default()).unwrap(),

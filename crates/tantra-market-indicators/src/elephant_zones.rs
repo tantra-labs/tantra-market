@@ -69,6 +69,7 @@ struct SessionRange {
 /// fn bar(open: f64, high: f64, low: f64, close: f64) -> Bar {
 ///     Bar {
 ///         instrument: InstrumentId::try_new(Exchange::Nse, "X").unwrap(),
+///         interval: tantra_core::Timeframe::M1,
 ///         open: Price::try_new(Decimal::from_f64_retain(open).unwrap()).unwrap(),
 ///         high: Price::try_new(Decimal::from_f64_retain(high).unwrap()).unwrap(),
 ///         low: Price::try_new(Decimal::from_f64_retain(low).unwrap()).unwrap(),

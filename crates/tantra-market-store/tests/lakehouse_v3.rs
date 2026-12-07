@@ -47,6 +47,7 @@ fn make_bar(inst: &InstrumentId, ts: DateTime<Utc>, close: &str) -> Bar {
         close: p,
         volume: Quantity::try_new(Decimal::from(1000)).unwrap(),
         timestamp: ts,
+        interval: tantra_core::Timeframe::D1,
     }
 }
 

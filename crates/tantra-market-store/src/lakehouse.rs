@@ -93,6 +93,17 @@ pub enum LakehouseError {
     /// A value does not fit `Decimal128(18, 4)` or a nanosecond timestamp.
     #[error("value out of range: {0}")]
     OutOfRange(String),
+    /// A bar's `interval` does not match the timeframe partition it is written to.
+    #[error("bar interval {actual:?} does not match write timeframe {expected:?}")]
+    IntervalMismatch {
+        /// Timeframe the caller is writing.
+        expected: Timeframe,
+        /// Interval carried by the offending bar.
+        actual: Timeframe,
+    },
+    /// A bar partition directory name is not a known timeframe.
+    #[error("unknown timeframe partition: {0}")]
+    UnknownTimeframe(String),
 }
 
 impl From<LakehouseError> for PortError {
@@ -812,6 +823,7 @@ fn read_bar_file(
     default_exchange: Option<Exchange>,
     target_uid: Option<&str>,
     target_instrument: Option<&InstrumentId>,
+    interval: Timeframe,
     out: &mut Vec<Bar>,
 ) -> Result<(), LakehouseError> {
     let file = file_name(path);
@@ -883,6 +895,7 @@ fn read_bar_file(
                 volume: Quantity::try_new(volume[i].unwrap_or(Decimal::ZERO))
                     .map_err(|e| bad(format!("volume: {e}")))?,
                 timestamp: ts[i],
+                interval,
             });
         }
     }
@@ -1070,6 +1083,12 @@ impl Lakehouse {
 
     /// Writes bars of one timeframe, one new file per `(exchange, IST year-month, symbol)`.
     pub fn write_bars(&self, tf: Timeframe, bars: &[Bar]) -> Result<Vec<PathBuf>, LakehouseError> {
+        if let Some(b) = bars.iter().find(|b| b.interval != tf) {
+            return Err(LakehouseError::IntervalMismatch {
+                expected: tf,
+                actual: b.interval,
+            });
+        }
         let mut groups: BTreeMap<(Exchange, i32, u32, String), Vec<&Bar>> = BTreeMap::new();
         for b in bars {
             let d = ist_date(b.timestamp);
@@ -1233,8 +1252,10 @@ impl Lakehouse {
         for ((timeframe, exchange, time_bucket), files) in bar_groups {
             let mut bars = Vec::new();
             let ex_parsed = exchange.parse::<Exchange>().ok();
+            let tf_parsed = Timeframe::parse_wire(&timeframe)
+                .map_err(|_| LakehouseError::UnknownTimeframe(timeframe.clone()))?;
             for p in &files {
-                read_bar_file(p, ex_parsed, None, None, &mut bars)?;
+                read_bar_file(p, ex_parsed, None, None, tf_parsed, &mut bars)?;
                 segments_merged += 1;
                 compacted_sources.push(p.clone());
             }
@@ -1252,7 +1273,7 @@ impl Lakehouse {
                 ) {
                     let obj = existing_entry.object_path(&self.root);
                     if obj.is_file() {
-                        read_bar_file(&obj, ex_parsed, None, None, &mut bars)?;
+                        read_bar_file(&obj, ex_parsed, None, None, tf_parsed, &mut bars)?;
                     }
                 }
             }
@@ -1482,6 +1503,7 @@ impl Lakehouse {
                     Some(instrument.exchange()),
                     target_uid,
                     Some(instrument),
+                    tf,
                     &mut out,
                 )?;
             }
@@ -1498,6 +1520,7 @@ impl Lakehouse {
                         Some(instrument.exchange()),
                         target_uid,
                         Some(instrument),
+                        tf,
                         &mut out,
                     )?;
                 }

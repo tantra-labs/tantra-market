@@ -10,6 +10,7 @@ use tantra_market_indicators::{
 fn bar(high: Decimal, low: Decimal, close: Decimal) -> Bar {
     Bar {
         instrument: InstrumentId::try_new(Exchange::Nse, "X").unwrap(),
+        interval: tantra_core::Timeframe::M1,
         open: Price::try_new(close).unwrap(),
         high: Price::try_new(high).unwrap(),
         low: Price::try_new(low).unwrap(),
