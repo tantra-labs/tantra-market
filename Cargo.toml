@@ -1,11 +1,10 @@
 [workspace]
 resolver = "2"
 members = [
+  "crates/tantra-market-compute",
   "crates/tantra-market-core",
   "crates/tantra-market-dhan",
-  "crates/tantra-market-indicators",
   "crates/tantra-market-store",
-  "crates/tantra-market-finance",
   "crates/tantra-market-zerodha",
 ]
 
@@ -20,11 +19,10 @@ repository = "https://github.com/tantra-labs/tantra-market"
 # Internal cross-repo kernel & L1 domain heart
 tantra-core = { path = "../tantra-core" }
 # Internal market-data crates (Tier 2A port of honba-me)
+tantra-market-compute = { path = "crates/tantra-market-compute" }
 tantra-market-core = { path = "crates/tantra-market-core" }
 tantra-market-dhan = { path = "crates/tantra-market-dhan" }
-tantra-market-finance = { path = "crates/tantra-market-finance" }
 tantra-market-zerodha = { path = "crates/tantra-market-zerodha" }
-tantra-market-indicators = { path = "crates/tantra-market-indicators" }
 tantra-market-store = { path = "crates/tantra-market-store" }
 
 # Async runtime & networking (native-only crates: feed, store, loaders, brokers)

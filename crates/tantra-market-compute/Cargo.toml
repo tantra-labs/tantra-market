@@ -1,0 +1,28 @@
+[package]
+name = "tantra-market-compute"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure market compute (L1): incremental technical indicators and generic market contracts/packs (India microstructure pack). Zero I/O, zero clock, WASM-portable"
+
+[features]
+default = ["india"]
+india = []
+
+[dependencies]
+tantra-core = { workspace = true }
+chrono = { workspace = true }
+chrono-tz = "0.10"
+rust_decimal = { workspace = true, features = ["maths"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+csv = { workspace = true }
+
+# Enables getrandom's `wasm_js` backend for `wasm32-unknown-unknown` (pulled via tantra-core -> uuid).
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }
+
+[dev-dependencies]
+rust_decimal_macros = { workspace = true }
+proptest = "1.4"
