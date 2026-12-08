@@ -34,18 +34,19 @@ pub fn decimal_from_f64(v: f64) -> Option<Decimal> {
 ///
 /// The interval is derived from the bar's specification; bars whose specification has no
 /// canonical [`Timeframe`] (e.g. second bars, odd steps) yield `None` and are skipped by
-/// [`bars_to_canonical`].
+/// [`bars_to_canonical`]. Bars violating the core OHLC invariants (`Bar::try_new`) also yield `None`.
 pub fn bar_to_canonical(bar: &wire::Bar) -> Option<Bar> {
-    Some(Bar {
-        instrument: bar.bar_type().instrument_id().clone(),
-        open: Price::try_new(decimal_from_f64(bar.open())?).ok()?,
-        high: Price::try_new(decimal_from_f64(bar.high())?).ok()?,
-        low: Price::try_new(decimal_from_f64(bar.low())?).ok()?,
-        close: Price::try_new(decimal_from_f64(bar.close())?).ok()?,
-        volume: Quantity::try_new(decimal_from_f64(bar.volume())?).ok()?,
-        timestamp: bar.ts_event().to_datetime(),
-        interval: bar.bar_type().spec().timeframe()?,
-    })
+    Bar::try_new(
+        bar.bar_type().instrument_id().clone(),
+        bar.bar_type().spec().timeframe()?,
+        Price::try_new(decimal_from_f64(bar.open())?).ok()?,
+        Price::try_new(decimal_from_f64(bar.high())?).ok()?,
+        Price::try_new(decimal_from_f64(bar.low())?).ok()?,
+        Price::try_new(decimal_from_f64(bar.close())?).ok()?,
+        Quantity::try_new(decimal_from_f64(bar.volume())?).ok()?,
+        bar.ts_event().to_datetime(),
+    )
+    .ok()
 }
 
 /// Converts legacy bars, skipping any with a non-finite field.
