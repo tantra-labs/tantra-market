@@ -7,9 +7,9 @@ use crate::finance::{RoundTripFeeEstimate, RoundTripLeg, estimate_structure_roun
 use rust_decimal::{Decimal, MathematicalOps};
 use tantra_core::{
     CoreError, FeeEstimateRequest, FeeProduct, FeeSchedulePort, InstrumentId, InstrumentKind,
-    Money, OptionType, OrderSide, PayoffCurveSpec, PayoffCurveSpecParts, PayoffPoint, PortError,
-    Price, Quantity,
+    Money, OptionType, OrderSide, PortError, Price, Quantity,
 };
+use tantra_research::{PayoffCurveSpec, PayoffCurveSpecParts, PayoffPoint};
 
 use crate::finance::pricing::{BlackScholesModel, PriceParams, PricingError, PricingModel};
 

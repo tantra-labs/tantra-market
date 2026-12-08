@@ -1,6 +1,6 @@
 //! Screener predicate evaluation over a bar series.
 //!
-//! Converged onto the canonical [`tantra_core::screener`] wire AST with pure
+//! Converged onto the canonical [`tantra_research`] wire AST with pure
 //! `rust_decimal::Decimal` arithmetic (zero floats).
 
 use std::collections::BTreeMap;
@@ -9,11 +9,11 @@ use std::fmt;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use tantra_core::Bar;
-pub use tantra_core::screener::{
+pub use tantra_core::signal::Timeframe;
+pub use tantra_research::{
     FilterOp, LogicalOp, MetricKeySpec, MetricPeriod, MetricRef, PredicateValue,
     ScreenerFilterGroup, ScreenerFilterItem, ScreenerFilterPredicate,
 };
-pub use tantra_core::signal::Timeframe;
 
 /// Screener evaluation error.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

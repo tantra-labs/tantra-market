@@ -11,6 +11,7 @@ india = []
 
 [dependencies]
 tantra-core = { workspace = true }
+tantra-research = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = "0.10"
 rust_decimal = { workspace = true, features = ["maths"] }
