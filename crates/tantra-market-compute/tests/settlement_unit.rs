@@ -4,7 +4,7 @@ use tantra_core::{InstrumentKind, PositionSide};
 
 #[path = "finance_common.rs"]
 mod common;
-use common::{Holidays, date};
+use common::{date, holidays};
 use tantra_market_compute::finance::settlement::PercentageMarginModel;
 use tantra_market_compute::finance::{
     MarginModel, MarginRequirement, MarketProfile, SettlementRules, SettlementType,
@@ -13,7 +13,7 @@ use tantra_market_compute::finance::{SettlementSchedule, StandardRollingSettleme
 
 #[test]
 fn t_plus_one_skips_weekends_and_holidays() {
-    let cal = Holidays(vec![date(2025, 1, 13)]);
+    let cal = holidays(vec![date(2025, 1, 13)]);
     let s = StandardRollingSettlement::t_plus_1();
     // Fri 10th -> Sat, Sun, holiday Mon 13th -> Tue 14th.
     assert_eq!(
@@ -24,7 +24,7 @@ fn t_plus_one_skips_weekends_and_holidays() {
 
 #[test]
 fn t_plus_zero_settles_on_the_trade_date() {
-    let cal = Holidays(vec![]);
+    let cal = holidays(vec![]);
     let s = StandardRollingSettlement::t_plus_0();
     assert_eq!(
         s.settlement_date(date(2025, 1, 11), InstrumentKind::Equity, &cal),
@@ -34,7 +34,7 @@ fn t_plus_zero_settles_on_the_trade_date() {
 
 #[test]
 fn t_plus_two_skips_weekends() {
-    let cal = Holidays(vec![]);
+    let cal = holidays(vec![]);
     let s = StandardRollingSettlement::t_plus_2();
     // Thu 9th -> Fri 10th (1), Sat/Sun skipped -> Mon 13th (2).
     assert_eq!(
@@ -45,7 +45,7 @@ fn t_plus_two_skips_weekends() {
 
 #[test]
 fn t_plus_two_skips_weekends_and_holidays() {
-    let cal = Holidays(vec![date(2025, 1, 13)]);
+    let cal = holidays(vec![date(2025, 1, 13)]);
     let s = StandardRollingSettlement::t_plus_2();
     // Fri 10th -> Sat, Sun, holiday Mon 13th -> Tue 14th, Wed 15th.
     assert_eq!(
@@ -100,7 +100,7 @@ fn schedule_phases_may_be_added_out_of_order() {
 
 #[test]
 fn settlement_date_uses_the_cycle_of_the_trade_date() {
-    let cal = Holidays(vec![]);
+    let cal = holidays(vec![]);
     let s = SettlementSchedule::new(2).from(date(2023, 1, 27), 1);
     // Thu 26 Jan 2023 trades settle T+2 (Mon 30th); Fri 27th trades T+1 (Mon 30th).
     assert_eq!(

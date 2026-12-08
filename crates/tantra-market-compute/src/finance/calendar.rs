@@ -1,8 +1,10 @@
 //! Generic trading session, market calendar, and holiday contracts.
 
-use chrono::{Datelike, Duration, NaiveDate, NaiveTime, Weekday};
+use chrono::{NaiveDate, NaiveTime};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+
+pub use tantra_core::TradingCalendar;
 
 use crate::finance::Result;
 
@@ -64,69 +66,29 @@ pub trait HolidaySource {
     fn holidays(&self) -> Result<Vec<NaiveDate>>;
 }
 
-/// A trading calendar: sessions, holidays, and trading-day date arithmetic.
-pub trait MarketCalendar: Send + Sync {
+/// Market-level calendar view: a core [`TradingCalendar`] plus the market's
+/// primary session window and settlement-day rule.
+///
+/// Holiday, trading-day and date arithmetic come from the single-source
+/// [`TradingCalendar`] port in `tantra-core`; this trait only adds what that
+/// port does not model.
+pub trait MarketCalendar: TradingCalendar {
     /// Returns the primary session window used on regular trading days.
     fn session(&self) -> Session;
-
-    /// Returns `true` if the given date is a declared market holiday.
-    fn is_holiday(&self, date: NaiveDate) -> bool;
-
-    /// Returns `true` if the given date is a trading day.
-    fn is_trading_day(&self, date: NaiveDate) -> bool {
-        !matches!(date.weekday(), Weekday::Sat | Weekday::Sun) && !self.is_holiday(date)
-    }
 
     /// Returns `true` if the given date is a settlement day.
     /// By default, settlement days match trading days.
     fn is_settlement_day(&self, date: NaiveDate) -> bool {
         self.is_trading_day(date)
     }
-
-    /// Returns the next trading day strictly after `date`.
-    fn next_trading_day(&self, date: NaiveDate) -> NaiveDate {
-        let mut d = date + Duration::days(1);
-        while !self.is_trading_day(d) {
-            d += Duration::days(1);
-        }
-        d
-    }
-
-    /// Returns the previous trading day strictly before `date`.
-    fn prev_trading_day(&self, date: NaiveDate) -> NaiveDate {
-        let mut d = date - Duration::days(1);
-        while !self.is_trading_day(d) {
-            d -= Duration::days(1);
-        }
-        d
-    }
-
-    /// Returns the number of trading days in `[start, end]`.
-    fn trading_days_between(&self, start: NaiveDate, end: NaiveDate) -> usize {
-        let mut count = 0;
-        let mut d = start;
-        while d <= end {
-            if self.is_trading_day(d) {
-                count += 1;
-            }
-            d += Duration::days(1);
-        }
-        count
-    }
 }
-
-/// Backward compatibility alias for [`MarketCalendar`].
-pub use MarketCalendar as TradingCalendar;
 
 impl<T: MarketCalendar + ?Sized> MarketCalendar for std::sync::Arc<T> {
     fn session(&self) -> Session {
         (**self).session()
     }
-    fn is_holiday(&self, date: NaiveDate) -> bool {
-        (**self).is_holiday(date)
-    }
-    fn is_trading_day(&self, date: NaiveDate) -> bool {
-        (**self).is_trading_day(date)
+    fn is_settlement_day(&self, date: NaiveDate) -> bool {
+        (**self).is_settlement_day(date)
     }
 }
 
@@ -134,10 +96,7 @@ impl<T: MarketCalendar + ?Sized> MarketCalendar for Box<T> {
     fn session(&self) -> Session {
         (**self).session()
     }
-    fn is_holiday(&self, date: NaiveDate) -> bool {
-        (**self).is_holiday(date)
-    }
-    fn is_trading_day(&self, date: NaiveDate) -> bool {
-        (**self).is_trading_day(date)
+    fn is_settlement_day(&self, date: NaiveDate) -> bool {
+        (**self).is_settlement_day(date)
     }
 }

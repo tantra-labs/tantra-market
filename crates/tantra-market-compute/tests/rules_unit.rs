@@ -150,11 +150,12 @@ fn validate_price_tolerance_matches_is_on_tick() {
 
 #[test]
 fn price_band_is_inclusive() {
-    let b = PriceBand::new(
+    let b = PriceBand::try_new(
         Price::try_new(dec!(90.0)).unwrap(),
         Price::try_new(dec!(110.0)).unwrap(),
         Price::try_new(dec!(100.0)).unwrap(),
-    );
+    )
+    .unwrap();
     assert!(
         b.contains(Price::try_new(dec!(90.0)).unwrap())
             && b.contains(Price::try_new(dec!(110.0)).unwrap())
@@ -174,4 +175,10 @@ fn default_symbol_grammar_trims_uppercases_and_rejects_blank() {
         g.validate("   "),
         Err(MarketError::InvalidSymbol { .. })
     ));
+}
+
+#[test]
+fn price_band_rejects_inverted_bounds() {
+    let p = |v| Price::try_new(v).unwrap();
+    assert!(PriceBand::try_new(p(dec!(110.0)), p(dec!(90.0)), p(dec!(100.0))).is_err());
 }

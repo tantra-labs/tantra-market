@@ -75,7 +75,7 @@ fn prev_trading_day_skips_weekend() {
 #[test]
 fn trading_days_between_january_2025() {
     assert_eq!(
-        test_calendar().trading_days_between(date(2025, 1, 1), date(2025, 1, 31)),
+        test_calendar().trading_days_between(date(2025, 1, 1), date(2025, 2, 1)),
         23
     );
 }

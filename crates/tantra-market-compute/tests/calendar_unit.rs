@@ -4,8 +4,8 @@ use chrono::NaiveTime;
 
 #[path = "finance_common.rs"]
 mod common;
-use common::{Holidays, date};
-use tantra_market_compute::finance::{MarketCalendar, Session};
+use common::{date, holidays};
+use tantra_market_compute::finance::{MarketCalendar, Session, TradingCalendar};
 
 fn hm(h: u32, m: u32) -> NaiveTime {
     NaiveTime::from_hms_opt(h, m, 0).unwrap()
@@ -41,7 +41,7 @@ fn continuous_session_covers_the_whole_day_but_the_last_second() {
 #[test]
 fn weekends_and_holidays_are_not_trading_days() {
     // 2025-01-06 is a Monday.
-    let cal = Holidays(vec![date(2025, 1, 7)]);
+    let cal = holidays(vec![date(2025, 1, 7)]);
     assert!(cal.is_trading_day(date(2025, 1, 6)));
     assert!(!cal.is_trading_day(date(2025, 1, 7)));
     assert!(!cal.is_trading_day(date(2025, 1, 11)));
@@ -51,22 +51,27 @@ fn weekends_and_holidays_are_not_trading_days() {
 
 #[test]
 fn next_and_prev_skip_holidays_and_weekends() {
-    let cal = Holidays(vec![date(2025, 1, 13)]);
+    let cal = holidays(vec![date(2025, 1, 13)]);
     // Fri 10th -> skip Sat, Sun, holiday Mon 13th -> Tue 14th.
     assert_eq!(cal.next_trading_day(date(2025, 1, 10)), date(2025, 1, 14));
     assert_eq!(cal.prev_trading_day(date(2025, 1, 14)), date(2025, 1, 10));
 }
 
 #[test]
-fn trading_days_between_is_inclusive_and_empty_when_reversed() {
-    let cal = Holidays(vec![date(2025, 1, 8)]);
+fn trading_days_between_is_half_open_and_empty_when_reversed() {
+    let cal = holidays(vec![date(2025, 1, 8)]);
     // Mon 6th..Fri 10th minus Wed 8th.
     assert_eq!(
-        cal.trading_days_between(date(2025, 1, 6), date(2025, 1, 10)),
+        cal.trading_days_between(date(2025, 1, 6), date(2025, 1, 11)),
         4
     );
+    // Half-open `[from, to)`: the end date itself is excluded.
     assert_eq!(
-        cal.trading_days_between(date(2025, 1, 6), date(2025, 1, 6)),
+        cal.trading_days_between(date(2025, 1, 6), date(2025, 1, 10)),
+        3
+    );
+    assert_eq!(
+        cal.trading_days_between(date(2025, 1, 6), date(2025, 1, 7)),
         1
     );
     assert_eq!(

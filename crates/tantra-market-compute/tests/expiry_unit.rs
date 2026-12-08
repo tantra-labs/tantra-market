@@ -4,7 +4,7 @@ use tantra_core::InstrumentKind;
 
 #[path = "finance_common.rs"]
 mod common;
-use common::{Holidays, date};
+use common::{date, holidays};
 use tantra_market_compute::finance::{ExpiryRules, LastThursdayExpiry};
 
 #[test]
@@ -33,7 +33,7 @@ fn is_expiry_date_matches_only_the_last_thursday() {
 
 #[test]
 fn holiday_expiry_moves_to_the_previous_trading_day() {
-    let cal = Holidays(vec![date(2025, 1, 30)]);
+    let cal = holidays(vec![date(2025, 1, 30)]);
     let r = LastThursdayExpiry;
     assert_eq!(
         r.adjust_for_holiday(date(2025, 1, 30), &cal),

@@ -5,26 +5,10 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
 use tantra_core::{Bar, Exchange, InstrumentId, Price, Quantity, Timeframe};
 
+use tantra_market_compute::finance::NseCalendar;
 use tantra_market_compute::finance::aggregator::{
     AggregatorError, BarAggregation, BarSpecification, SessionBarAggregator,
 };
-use tantra_market_compute::finance::calendar::{MarketCalendar, Session};
-
-#[derive(Debug)]
-struct MockCalendar;
-
-impl MarketCalendar for MockCalendar {
-    fn session(&self) -> Session {
-        Session::new(
-            NaiveTime::from_hms_opt(9, 15, 0).unwrap(),
-            NaiveTime::from_hms_opt(15, 30, 0).unwrap(),
-        )
-    }
-
-    fn is_holiday(&self, _date: NaiveDate) -> bool {
-        false
-    }
-}
 
 fn bar_at(
     symbol: &str,
@@ -50,7 +34,7 @@ fn bar_at(
 
 #[test]
 fn htf_bar_only_when_complete() {
-    let calendar = MockCalendar;
+    let calendar = NseCalendar::from_holidays([]);
     let target_spec = BarSpecification::new(1, BarAggregation::Day);
     let mut aggregator = SessionBarAggregator::new(calendar, target_spec).expect("supported spec");
 
@@ -96,7 +80,7 @@ fn htf_bar_only_when_complete() {
 
 #[test]
 fn htf_bar_emitted_on_next_session_arrival() {
-    let calendar = MockCalendar;
+    let calendar = NseCalendar::from_holidays([]);
     let target_spec = BarSpecification::new(1, BarAggregation::Day);
     let mut aggregator = SessionBarAggregator::new(calendar, target_spec).expect("supported spec");
 
@@ -120,7 +104,8 @@ fn htf_bar_emitted_on_next_session_arrival() {
 #[test]
 fn emitted_bar_stamps_target_interval() {
     let spec = BarSpecification::new(1, BarAggregation::Day);
-    let mut aggregator = SessionBarAggregator::new(MockCalendar, spec).expect("supported spec");
+    let mut aggregator =
+        SessionBarAggregator::new(NseCalendar::from_holidays([]), spec).expect("supported spec");
     let date = NaiveDate::from_ymd_opt(2026, 5, 10).unwrap();
     let open = NaiveDateTime::new(date, NaiveTime::from_hms_opt(9, 15, 0).unwrap());
     assert_eq!(
@@ -148,7 +133,8 @@ fn unsupported_specification_is_rejected() {
         BarSpecification::new(5, BarAggregation::Second),
         BarSpecification::new(7, BarAggregation::Minute),
     ] {
-        let err = SessionBarAggregator::new(MockCalendar, spec).expect_err("must reject");
+        let err = SessionBarAggregator::new(NseCalendar::from_holidays([]), spec)
+            .expect_err("must reject");
         assert_eq!(
             err,
             AggregatorError::UnsupportedSpecification {

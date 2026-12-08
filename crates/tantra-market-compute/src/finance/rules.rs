@@ -6,37 +6,9 @@
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
-use tantra_core::{InstrumentId, Price, Quantity};
+use tantra_core::{InstrumentId, Price, PriceBand, Quantity};
 
 use crate::finance::{MarketError, Result};
-
-/// Price band (circuit limits) for an instrument on a trading day.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PriceBand {
-    /// Lower circuit / floor limit price.
-    pub lower: Price,
-    /// Upper circuit / ceiling limit price.
-    pub upper: Price,
-    /// Reference price (previous close) used for band calculation.
-    pub reference_price: Price,
-}
-
-impl PriceBand {
-    /// Creates a new price band.
-    pub fn new(lower: Price, upper: Price, reference_price: Price) -> Self {
-        debug_assert!(upper >= lower, "upper band must be >= lower band");
-        Self {
-            lower,
-            upper,
-            reference_price,
-        }
-    }
-
-    /// Checks if a price is within the band.
-    pub fn contains(&self, price: Price) -> bool {
-        price >= self.lower && price <= self.upper
-    }
-}
 
 /// Why an order quantity breaks an instrument's rules (ADR 0018 decision 4a).
 #[derive(Clone, Copy, Debug, PartialEq)]

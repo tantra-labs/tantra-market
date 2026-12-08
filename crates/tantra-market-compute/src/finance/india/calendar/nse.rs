@@ -2,11 +2,12 @@
 
 use std::collections::HashSet;
 
-use chrono::{NaiveDate, NaiveTime};
+use chrono::{Datelike, FixedOffset, NaiveDate, NaiveTime, Weekday};
+use tantra_core::SessionWindow;
 
 use super::super::error::Result;
 
-use super::source::{HolidaySource, TradingCalendar};
+use super::source::{HolidaySource, MarketCalendar, TradingCalendar};
 
 pub use crate::finance::calendar::Session;
 
@@ -47,11 +48,36 @@ impl NseCalendar {
 }
 
 impl TradingCalendar for NseCalendar {
-    fn session(&self) -> Session {
-        self.session
+    fn is_trading_day(&self, date: NaiveDate) -> bool {
+        !matches!(date.weekday(), Weekday::Sat | Weekday::Sun) && !self.is_holiday(date)
     }
 
     fn is_holiday(&self, date: NaiveDate) -> bool {
         self.holidays.contains(&date)
+    }
+
+    fn session_for_date(&self, date: NaiveDate) -> Option<SessionWindow> {
+        self.is_trading_day(date)
+            .then(|| SessionWindow::new(self.session.open(), self.session.close()))
+    }
+
+    fn holidays(&self) -> Vec<NaiveDate> {
+        let mut days: Vec<NaiveDate> = self.holidays.iter().copied().collect();
+        days.sort_unstable();
+        days
+    }
+
+    fn timezone_offset(&self) -> FixedOffset {
+        FixedOffset::east_opt(5 * 3600 + 1800).expect("IST offset is valid")
+    }
+
+    fn venue_tz(&self) -> &'static str {
+        "Asia/Kolkata"
+    }
+}
+
+impl MarketCalendar for NseCalendar {
+    fn session(&self) -> Session {
+        self.session
     }
 }

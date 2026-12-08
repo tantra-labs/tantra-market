@@ -16,17 +16,7 @@ use tantra_market_compute::finance::studies::pipeline::{
 };
 use tantra_market_compute::finance::studies::spreads::{RollBasisMode, SpreadCostConfig};
 use tantra_market_compute::finance::studies::{IntradayBar, OhlcvBar, StudyAssetClass};
-use tantra_market_compute::finance::{MarketCalendar, NseCalendar, Session};
-
-struct PlainCalendar;
-impl MarketCalendar for PlainCalendar {
-    fn session(&self) -> Session {
-        Session::regular()
-    }
-    fn is_holiday(&self, _date: NaiveDate) -> bool {
-        false
-    }
-}
+use tantra_market_compute::finance::{NseCalendar, TradingCalendar};
 
 fn make_daily_study_bars(start: NaiveDate, count: usize, step_pcts: &[Decimal]) -> Vec<StudyBar> {
     let cal = NseCalendar::from_holidays(vec![]);
@@ -97,7 +87,7 @@ fn make_intraday_session_bars(
 
 #[test]
 fn session_clock_slices_nse_sep2025_cutover_mcx_and_daily_regimes() {
-    let cal = PlainCalendar;
+    let cal = NseCalendar::from_holidays([]);
     // Crossing Sep 3, 2025 NSE cutover cleanly
     let d1 = NaiveDate::from_ymd_opt(2025, 9, 2).unwrap();
     let d2 = NaiveDate::from_ymd_opt(2025, 9, 3).unwrap();
@@ -177,7 +167,7 @@ fn split_artifact_guard_backward_adjusts_corporate_split_and_prevents_atr_spike(
 
 #[test]
 fn elephant_zones_extractor_matches_empirical_bands_polarity_flip_and_outer_sl() {
-    let cal = PlainCalendar;
+    let cal = NseCalendar::from_holidays([]);
     let bars = make_daily_study_bars(
         NaiveDate::from_ymd_opt(2025, 1, 2).unwrap(),
         120,
@@ -221,7 +211,7 @@ fn elephant_zones_extractor_matches_empirical_bands_polarity_flip_and_outer_sl()
 
 #[test]
 fn strategy_loop_kernel_proves_outer_buffer_cuts_stop_outs_and_supports_multiple_strategies() {
-    let cal = PlainCalendar;
+    let cal = NseCalendar::from_holidays([]);
     // Build a realistic 180-bar series with sharp stop-hunt wicks around zone edges followed by recovery
     let start = NaiveDate::from_ymd_opt(2025, 1, 2).unwrap();
     let mut bars = Vec::new();
@@ -360,7 +350,7 @@ fn strategy_loop_kernel_proves_outer_buffer_cuts_stop_outs_and_supports_multiple
 
 #[test]
 fn rejection_wick_filter_selects_high_wick_reclaims_cleanly() {
-    let cal = PlainCalendar;
+    let cal = NseCalendar::from_holidays([]);
     let bars = make_daily_study_bars(
         NaiveDate::from_ymd_opt(2025, 2, 3).unwrap(),
         80,
@@ -383,7 +373,7 @@ fn rejection_wick_filter_selects_high_wick_reclaims_cleanly() {
 
 #[test]
 fn parameter_sweep_runner_computes_is_oos_wfe_and_deflated_sharpe() {
-    let cal = PlainCalendar;
+    let cal = NseCalendar::from_holidays([]);
     let bars = make_daily_study_bars(
         NaiveDate::from_ymd_opt(2025, 1, 2).unwrap(),
         160,
@@ -441,7 +431,7 @@ fn parameter_sweep_runner_computes_is_oos_wfe_and_deflated_sharpe() {
 
 #[test]
 fn hedge_synthesizer_produces_day_weekly_monthly_and_commodity_structures_with_chain_awareness() {
-    let cal = PlainCalendar;
+    let cal = NseCalendar::from_holidays([]);
     let bars = make_daily_study_bars(
         NaiveDate::from_ymd_opt(2025, 3, 3).unwrap(),
         70,
@@ -568,7 +558,7 @@ fn hedge_synthesizer_produces_day_weekly_monthly_and_commodity_structures_with_c
 
 #[test]
 fn golden_vector_parity_with_elephant_edge_overlay_ts() {
-    let cal = PlainCalendar;
+    let cal = NseCalendar::from_holidays([]);
     let d1 = NaiveDate::from_ymd_opt(2026, 9, 1).unwrap();
     let d2 = NaiveDate::from_ymd_opt(2026, 9, 2).unwrap();
     let d3 = NaiveDate::from_ymd_opt(2026, 9, 3).unwrap();
@@ -803,7 +793,7 @@ fn golden_vector_parity_with_stop_hunt_buffer_study_ts() {
             spread_cost: SpreadCostConfig::default(),
             live_chain: Vec::new(),
         },
-        &PlainCalendar,
+        &NseCalendar::from_holidays([]),
         &ElephantZonesExtractor::default(),
         &ZoneTouchEntryFilter,
     )

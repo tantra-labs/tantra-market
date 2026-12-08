@@ -7,10 +7,10 @@ the pluggable `india` market pack and the `null` offline test pack.
 
 | Module | Purpose |
 |--------|---------|
-| `calendar.rs` | Generic trading-session/calendar contracts: `Session`, `MarketCalendar`, `TradingCalendar`, `HolidaySource` |
+| `calendar.rs` | Trading-session contracts: `Session`, `MarketCalendar` (supertrait of core `TradingCalendar`, re-exported), `HolidaySource` |
 | `costs.rs` | `Charge`, `FeeBreakdown`, `CostSchedule`, `DatedCostScheduleSource`, `MarketSegment`, `edge_after_costs` |
 | `expiry.rs` | `ExpiryRules` trait + `LastThursdayExpiry` (standard monthly rule) |
-| `rules.rs` | `PriceBand`, `InstrumentRules`, `InstrumentRulesProvider`, `SymbolGrammar`, `PriceViolation`/`QuantityViolation` |
+| `rules.rs` | `InstrumentRules`, `InstrumentRulesProvider`, `SymbolGrammar`, `PriceViolation`/`QuantityViolation` |
 | `settlement.rs` | `MarginModel`, `MarginRequirement`, `PercentageMarginModel`, `SettlementRules`, `StandardRollingSettlement` (T+0/T+1/T+2), `SettlementSchedule` (dated phases) |
 | `profile.rs` | `MarketProfile` trait (bundle of calendar+rules+costs+margin+settlement) + `MarketRegistry` |
 | `universes.rs` | `Universe`, `UniverseSource`, `StaticUniverse` |

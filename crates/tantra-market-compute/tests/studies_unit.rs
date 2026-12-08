@@ -12,20 +12,7 @@ use tantra_market_compute::finance::studies::{
     evaluate_event_study, evaluate_forecasting, evaluate_options_overlay, evaluate_returns_study,
     run_orb15_flip_backtest, slice_periods,
 };
-use tantra_market_compute::finance::{MarketCalendar, NseCalendar, Session};
-
-struct FixedHolidayCalendar {
-    holidays: Vec<NaiveDate>,
-}
-
-impl MarketCalendar for FixedHolidayCalendar {
-    fn session(&self) -> Session {
-        Session::regular()
-    }
-    fn is_holiday(&self, date: NaiveDate) -> bool {
-        self.holidays.contains(&date)
-    }
-}
+use tantra_market_compute::finance::{NseCalendar, TradingCalendar};
 
 fn generate_trading_bars(start: NaiveDate, days: usize, step_pcts: &[Decimal]) -> Vec<OhlcvBar> {
     let cal = NseCalendar::from_holidays(vec![]);
@@ -106,9 +93,7 @@ fn nse_sep_2025_weekly_cutover_switches_from_thu_to_tue_cleanly() {
 #[test]
 fn holiday_on_thursday_pulls_expiry_to_wednesday() {
     let thu_holiday = NaiveDate::from_ymd_opt(2025, 8, 14).unwrap();
-    let cal = FixedHolidayCalendar {
-        holidays: vec![thu_holiday],
-    };
+    let cal = NseCalendar::from_holidays(vec![thu_holiday]);
     let bars = generate_trading_bars(
         NaiveDate::from_ymd_opt(2025, 8, 8).unwrap(),
         12,

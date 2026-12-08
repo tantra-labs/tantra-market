@@ -1,7 +1,7 @@
 //! Null market pack for unit testing, offline simulation, and headless test harnesses.
 
-use chrono::{NaiveDate, NaiveTime};
-use tantra_core::{Currency, OrderSide};
+use chrono::{FixedOffset, NaiveDate, NaiveTime};
+use tantra_core::{Currency, OrderSide, SessionWindow, TradingCalendar};
 
 use crate::finance::calendar::{MarketCalendar, Session};
 use crate::finance::costs::{CostSchedule, FeeBreakdown, MarketSegment};
@@ -16,20 +16,43 @@ use crate::finance::settlement::{
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NullCalendar;
 
-impl MarketCalendar for NullCalendar {
-    fn session(&self) -> Session {
-        Session::new(
+impl NullCalendar {
+    fn window() -> SessionWindow {
+        SessionWindow::new(
             NaiveTime::from_hms_opt(0, 0, 0).unwrap(),
             NaiveTime::from_hms_opt(23, 59, 59).unwrap(),
         )
+    }
+}
+
+impl TradingCalendar for NullCalendar {
+    fn is_trading_day(&self, _date: NaiveDate) -> bool {
+        true
     }
 
     fn is_holiday(&self, _date: NaiveDate) -> bool {
         false
     }
 
-    fn is_trading_day(&self, _date: NaiveDate) -> bool {
-        true
+    fn session_for_date(&self, _date: NaiveDate) -> Option<SessionWindow> {
+        Some(Self::window())
+    }
+
+    fn holidays(&self) -> Vec<NaiveDate> {
+        Vec::new()
+    }
+
+    fn timezone_offset(&self) -> FixedOffset {
+        FixedOffset::east_opt(0).expect("zero offset is valid")
+    }
+}
+
+impl MarketCalendar for NullCalendar {
+    fn session(&self) -> Session {
+        Session::new(
+            NaiveTime::from_hms_opt(0, 0, 0).unwrap(),
+            NaiveTime::from_hms_opt(23, 59, 59).unwrap(),
+        )
     }
 
     fn is_settlement_day(&self, _date: NaiveDate) -> bool {
