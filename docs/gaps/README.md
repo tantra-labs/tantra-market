@@ -22,6 +22,7 @@ at the workspace root for cross-repo visibility.
 | [0020](0020-options-intraday-oi-timeseries-and-futures-buildup-projections.md) | Missing minute-level option-chain OI/straddle timeseries reader and 50-session futures buildup/cycle projections (`Options Lab` & `Futures Lab`, medium) | `crates/tantra-market-store`, `crates/tantra-market-indicators` |
 | [0021](0021-snapshot-rest-quote-rate-limit.md) | Snapshot REST quote calls not rate-limited per broker; `RateLimited { retry_after }` not waited on (low; split from 0016) | `crates/tantra-market-{core,dhan,zerodha}` |
 | [0022](0022-aggregator-bar-timestamp-is-close-not-open.md) | `SessionBarAggregator` stamps aggregated bars with close time; core v18 `Bar.timestamp` is the open time (medium) | `crates/tantra-market-finance` (`aggregator`) |
+| [0023](0023-tokio-free-coalescing-tick-buffer.md) | Optional sync tokio-free `CoalescingTickBuffer` so it can live in wasm-clean `tantra-market-compute` (low; plan 0026 Ph1.3b, relates to 0012) | `crates/tantra-market-core` |
 
 ## Closed gaps
 
