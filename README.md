@@ -7,8 +7,7 @@ High-throughput market data ingestion, normalization, and indicator calculation 
 ## Subcrates
 
 - `tantra-market-core` — Feed ports (`MarketDataFeed`), `WsClient` transport, tick coalescing, reconnection
-- `tantra-market-finance` — Calendars, costs/fee schedule, F&O grammar, India market pack, plus `pricing` (Black-Scholes, option structures) and `normalizer` (instrument master, corporate actions)
-- `tantra-market-indicators` — Streaming technical indicators, screener predicates, plus `signals` (explainable signal detectors and rulesets)
+- `tantra-market-compute` — Pure compute: `finance` (calendars, costs/fee schedule, F&O grammar, India market pack, `pricing` Black-Scholes, `normalizer` instrument master/corporate actions) and `indicators` (streaming technical indicators, screener predicates, `signals` detectors and rulesets)
 - `tantra-market-store` — Parquet lakehouse, dataset readers, tick store and recorders
 - `tantra-market-zerodha` — Zerodha Kite binary WebSocket feed
 - `tantra-market-dhan` — Dhan WebSocket feed adapter (skeleton)
