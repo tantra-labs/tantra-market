@@ -1,11 +1,11 @@
 //! The `ReportWriter` trait.
 
-use tantra_agent_analytics::PerformanceReport;
+use tantra_core::PerformanceSummary;
 
 use crate::export::error::Result;
 
-/// Something that serializes a [`PerformanceReport`].
+/// Something that serializes a [`PerformanceSummary`].
 pub trait ReportWriter {
     /// Writes the report.
-    fn write(&mut self, report: &PerformanceReport) -> Result<()>;
+    fn write(&mut self, report: &PerformanceSummary) -> Result<()>;
 }

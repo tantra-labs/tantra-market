@@ -26,8 +26,6 @@ tantra-market-finance = { path = "crates/tantra-market-finance" }
 tantra-market-zerodha = { path = "crates/tantra-market-zerodha" }
 tantra-market-indicators = { path = "crates/tantra-market-indicators" }
 tantra-market-store = { path = "crates/tantra-market-store" }
-# Performance analytics (report exporters in tantra-market-store)
-tantra-agent-analytics = { path = "../tantra-agent/crates/tantra-agent-analytics" }
 
 # Async runtime & networking (native-only crates: feed, store, loaders, brokers)
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }

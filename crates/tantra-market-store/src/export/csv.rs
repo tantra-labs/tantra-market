@@ -2,12 +2,13 @@
 
 use std::io::Write;
 
-use tantra_agent_analytics::PerformanceReport;
+use rust_decimal::Decimal;
+use tantra_core::PerformanceSummary;
 
 use crate::export::error::Result;
 use crate::export::writer::ReportWriter;
 
-/// Writes a [`PerformanceReport`] as a two-column `metric,value` CSV.
+/// Writes a [`PerformanceSummary`] as a two-column `metric,value` CSV.
 pub struct CsvReportWriter<W: Write> {
     inner: W,
     header_written: bool,
@@ -30,8 +31,15 @@ fn opt(v: Option<f64>) -> String {
     }
 }
 
+fn opt_dec(v: Option<Decimal>) -> String {
+    match v {
+        Some(x) => format!("{x}"),
+        None => String::new(),
+    }
+}
+
 impl<W: Write> ReportWriter for CsvReportWriter<W> {
-    fn write(&mut self, r: &PerformanceReport) -> Result<()> {
+    fn write(&mut self, r: &PerformanceSummary) -> Result<()> {
         if !self.header_written {
             writeln!(self.inner, "metric,value")?;
             self.header_written = true;
@@ -46,8 +54,8 @@ impl<W: Write> ReportWriter for CsvReportWriter<W> {
             ("trades.gross_profit", format!("{}", r.trades.gross_profit)),
             ("trades.gross_loss", format!("{}", r.trades.gross_loss)),
             ("trades.profit_factor", opt(r.trades.profit_factor)),
-            ("trades.avg_win", opt(r.trades.avg_win)),
-            ("trades.avg_loss", opt(r.trades.avg_loss)),
+            ("trades.avg_win", opt_dec(r.trades.avg_win)),
+            ("trades.avg_loss", opt_dec(r.trades.avg_loss)),
             ("trades.total_pnl", format!("{}", r.trades.total_pnl)),
             ("trades.expectancy", format!("{}", r.trades.expectancy)),
             ("trades.total_fees", format!("{}", r.trades.total_fees)),

@@ -2,12 +2,12 @@
 
 use std::io::Write;
 
-use tantra_agent_analytics::PerformanceReport;
+use tantra_core::PerformanceSummary;
 
 use crate::export::error::Result;
 use crate::export::writer::ReportWriter;
 
-/// Writes a [`PerformanceReport`] as JSON.
+/// Writes a [`PerformanceSummary`] as JSON.
 pub struct JsonReportWriter<W: Write> {
     inner: W,
     pretty: bool,
@@ -32,7 +32,7 @@ impl<W: Write> JsonReportWriter<W> {
 }
 
 impl<W: Write> ReportWriter for JsonReportWriter<W> {
-    fn write(&mut self, report: &PerformanceReport) -> Result<()> {
+    fn write(&mut self, report: &PerformanceSummary) -> Result<()> {
         if self.pretty {
             serde_json::to_writer_pretty(&mut self.inner, report)?;
         } else {

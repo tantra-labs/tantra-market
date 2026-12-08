@@ -8,39 +8,39 @@ use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use parquet::arrow::ArrowWriter;
 
-use tantra_agent_analytics::{EquityStats, PerformanceReport, TradeStats};
-use tantra_core::{Exchange, InstrumentId};
+use rust_decimal_macros::dec;
+use tantra_core::{EquitySummary, Exchange, InstrumentId, PerformanceSummary, TradeSummary};
 use tantra_market_store::export::{
     CsvReportWriter, JsonReportWriter, MarkdownReportWriter, ReportWriter,
 };
 use tantra_market_store::import::parquet_source::{ParquetBarSource, ParquetError, bar_schema};
 use tantra_market_store::wire::{BarAggregation, BarSpecification, PriceType};
 
-fn sample_report() -> PerformanceReport {
-    PerformanceReport {
-        trades: TradeStats {
+fn sample_report() -> PerformanceSummary {
+    PerformanceSummary {
+        trades: TradeSummary {
             n_trades: 10,
             n_wins: 6,
             n_losses: 4,
             n_flat: 0,
             win_rate: 0.60,
-            gross_profit: 1200.0,
-            gross_loss: 400.0,
+            gross_profit: dec!(1200),
+            gross_loss: dec!(400),
             profit_factor: Some(3.0),
-            avg_win: Some(200.0),
-            avg_loss: Some(-100.0),
-            total_pnl: 800.0,
-            expectancy: 80.0,
-            total_fees: 15.0,
+            avg_win: Some(dec!(200)),
+            avg_loss: Some(dec!(-100)),
+            total_pnl: dec!(800),
+            expectancy: dec!(80),
+            total_fees: dec!(15),
         },
-        equity: EquityStats {
+        equity: EquitySummary {
             n_periods: 252,
             total_return: 0.25,
             annualized_return: 0.25,
             annualized_volatility: 0.15,
             sharpe: Some(1.6667),
             sortino: Some(2.1000),
-            max_drawdown: 50.0,
+            max_drawdown: dec!(50),
             max_drawdown_pct: 0.05,
             calmar: Some(5.0),
         },
@@ -83,8 +83,9 @@ fn test_json_report_writer_compact_and_pretty() {
     compact_writer.write(&report).expect("compact write");
     let compact_str = String::from_utf8(compact_buf).expect("utf8");
     assert!(!compact_str.contains('\n'));
+    assert!(compact_str.contains("\"gross_profit\":\"1200\""));
 
-    let deserialized: PerformanceReport =
+    let deserialized: PerformanceSummary =
         serde_json::from_str(&compact_str).expect("deserialize compact");
     assert_eq!(deserialized, report);
 
@@ -95,7 +96,7 @@ fn test_json_report_writer_compact_and_pretty() {
     let pretty_str = String::from_utf8(pretty_buf).expect("utf8");
     assert!(pretty_str.contains('\n'));
 
-    let deserialized_pretty: PerformanceReport =
+    let deserialized_pretty: PerformanceSummary =
         serde_json::from_str(&pretty_str).expect("deserialize pretty");
     assert_eq!(deserialized_pretty, report);
 }
@@ -114,6 +115,7 @@ fn test_csv_report_writer() {
     assert!(lines.contains(&"trades.n_trades,10"));
     assert!(lines.contains(&"trades.win_rate,0.6"));
     assert!(lines.contains(&"trades.profit_factor,3"));
+    assert!(lines.contains(&"trades.gross_profit,1200"));
     assert!(lines.contains(&"equity.n_periods,252"));
     assert!(lines.contains(&"equity.total_return,0.25"));
     assert!(lines.contains(&"equity.sharpe,1.6667"));
@@ -130,6 +132,7 @@ fn test_markdown_report_writer() {
     assert!(md_str.contains("# Performance Report"));
     assert!(md_str.contains("## Trades"));
     assert!(md_str.contains("| Win rate | 60.00% |"));
+    assert!(md_str.contains("| Gross profit | 1200.00 |"));
     assert!(md_str.contains("## Equity"));
     assert!(md_str.contains("| Sharpe | 1.6667 |"));
 }

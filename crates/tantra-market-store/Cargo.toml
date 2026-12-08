@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 tantra-core = { workspace = true }
-tantra-agent-analytics = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -23,4 +22,5 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
+rust_decimal_macros = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros"] }

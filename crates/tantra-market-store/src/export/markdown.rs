@@ -2,12 +2,12 @@
 
 use std::io::Write;
 
-use tantra_agent_analytics::PerformanceReport;
+use tantra_core::PerformanceSummary;
 
 use crate::export::error::Result;
 use crate::export::writer::ReportWriter;
 
-/// Renders a [`PerformanceReport`] as a human-readable Markdown document.
+/// Renders a [`PerformanceSummary`] as a human-readable Markdown document.
 pub struct MarkdownReportWriter<W: Write> {
     inner: W,
 }
@@ -27,7 +27,7 @@ fn opt(v: Option<f64>) -> String {
 }
 
 impl<W: Write> ReportWriter for MarkdownReportWriter<W> {
-    fn write(&mut self, r: &PerformanceReport) -> Result<()> {
+    fn write(&mut self, r: &PerformanceSummary) -> Result<()> {
         writeln!(self.inner, "# Performance Report\n")?;
         writeln!(self.inner, "## Trades\n")?;
         writeln!(self.inner, "| Metric | Value |")?;
