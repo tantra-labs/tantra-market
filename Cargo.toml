@@ -19,7 +19,6 @@ repository = "https://github.com/tantra-labs/tantra-market"
 [workspace.dependencies]
 # Internal cross-repo kernel & L1 domain heart
 tantra-core = { path = "../tantra-core" }
-tantra-ledger = { path = "../tantra-ledger/crates/tantra-ledger" }
 # Internal market-data crates (Tier 2A port of honba-me)
 tantra-market-core = { path = "crates/tantra-market-core" }
 tantra-market-dhan = { path = "crates/tantra-market-dhan" }

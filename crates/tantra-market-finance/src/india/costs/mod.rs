@@ -6,7 +6,7 @@ pub mod model;
 pub mod source;
 pub mod stt;
 
-pub use tantra_ledger::journal::{segments, statutory};
+pub use tantra_core::{segments, statutory};
 
 use std::sync::Arc;
 
