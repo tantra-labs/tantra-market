@@ -1,31 +1,16 @@
-# 0019 — MCX agricultural commodities priced at non-agri statutory rates
+# 0019 — Wire MCX agricultural commodity class into `tantra_core::FeeEstimateRequest`
 
-**Status**: open
-**Area**: `crates/tantra-market-finance` (`india::costs::fee_schedule`); request shape in `tantra-core` (`FeeEstimateRequest`)
-**Follows**: gap `0018` (MCX/CDS statutory fee schedule)
+**Status**: open (**partially implemented 2026-12-09**, `62519a5`)
+**Area**: `tantra-core` (`FeeEstimateRequest`), `tantra-market-compute` (`india::costs::fee_schedule`), `tantra-data` metadata
+**Follows**: gap `0018` (closed `b582ae5`)
 
-## What's hardcoded
+## Implemented (`62519a5`)
 
-`IndiaFeeSchedule` prices every MCX future and option at the **non-agricultural** statutory rates:
+- Added `CommodityClass::{Agri, NonAgri}` and `IndiaFeeSchedule::estimate_order_fees_with_class` (`crates/tantra-market-compute/src/finance/india/costs/fee_schedule.rs`):
+  - MCX `Agri` applies 0% CTT, `₹1/crore` (`1e-7`) SEBI turnover fee, and MCX/F&A/631/2024 agri futures rate (`0.00175%` / `₹1.75/lakh`), verified by golden tests in `tests/fee_schedule_tests.rs`.
+  - `FeeSchedulePort::estimate_order_fees` defaults conservatively to `CommodityClass::NonAgri` while `FeeEstimateRequest` lacks the field.
 
-- CTT 0.01% on the sell side of a future (agricultural futures are exempt from CTT);
-- SEBI turnover fee ₹10/crore (agricultural commodity derivatives pay ₹1/crore);
-- the non-agri MCX transaction charge (`segments::mcx_futures_rate` / `mcx_options_rate`).
+## What remains (upstream `tantra-core` + `tantra-data`)
 
-## Why
-
-`tantra_core::FeeEstimateRequest` carries `instrument`, `instrument_kind`, `side`, `price`, `quantity`
-and `product`. Nothing in it says whether an MCX contract's underlying is a notified agricultural
-commodity, so the schedule cannot pick the agri rates. Non-agri is the conservative default: it
-can only overstate fees on agri contracts (cotton, mentha oil, cardamom, …), never understate them.
-The volume on MCX is overwhelmingly non-agri (bullion, energy, base metals).
-
-## How to close it
-
-1. Add a commodity class to the fee request in `tantra-core`, for example
-   `FeeEstimateRequest::commodity_class: Option<CommodityClass { Agri, NonAgri }>`, defaulting to
-   `None`. `None` keeps today's non-agri pricing.
-2. Source the MCX agri transaction charge from the current MCX circular, and branch CTT, the SEBI
-   fee and the exchange charge on the class.
-3. Populate the class from the instrument master (`tantra-data` MCX contract metadata).
-4. Add a golden contract-note test for one agri future (no CTT, ₹1/crore SEBI fee).
+1. Add `commodity_class: Option<CommodityClass>` (defaulting to `None` -> `NonAgri`) to `tantra_core::FeeEstimateRequest` so callers through `FeeSchedulePort::estimate_order_fees` automatically pick agri rates.
+2. Populate the class from `tantra-data` MCX contract metadata.

@@ -1,31 +1,21 @@
-# 0014 — Lakehouse v3 has two independent writers with no lock, non-CAS ref update and TOCTOU part naming
+# 0014 — Lakehouse v3 cross-language JSON schema SSOT and object-store conditional-put `RefStore`
 
-**Status**: open
-**Filed**: 2026-11-23 — workspace design review (root plan 0021) · **Kind**: design-flaw · **Severity**: high
+**Status**: open (**partially implemented 2026-12-09**, `21083ba`)
+**Filed**: 2026-11-23 — workspace design review (root plan 0021) · **Kind**: design-flaw · **Severity**: medium
 **Plan**: [0006](../plans/0006-design-review-2026-11.md)
 
-## What's stubbed or hardcoded
+## Implemented (`21083ba`)
 
-- `crates/tantra-market-store/src/manifest.rs:875` `write_atomic(&root.join(&ref_rel), commit_sha)` overwrites `refs/heads/main` unconditionally. Two writers (Rust `compact_v3` / recorder and Python `ManifestStore.commit`, `tantra-data/tantra_data/adapters/manifest_store.py:184`) each read the parent, then both write; last writer wins and the other commit becomes unreachable. No lock file exists on either side.
-- `crates/tantra-market-store/src/lakehouse.rs:886-896` `next_part_path`: `exists()` check then `rename`; `crates/tantra-market-store/src/lakehouse.rs:906-913` uses the fixed temp name `<file>.parquet.tmp`, so concurrent recorders collide on it and silently overwrite a part.
-- `crates/tantra-market-store/src/manifest.rs:~852-857` hand-rolls canonical JSON "to match Python `json.dumps(sort_keys=True, separators)`" (comment at `manifest.rs:~842`); float/escape differences silently change the hash.
-- Schemas are declared twice: Rust `crates/tantra-market-store/src/lakehouse.rs:153-157` (`Field::new("kind", ...)`) vs Python `tantra-data/tantra_data/adapters/lakehouse_v3.py:16` (`BARS_SCHEMA`, `ALIASES_SCHEMA`) and `tantra-data/tantra_data/adapters/parquet_catalog.py:36` (`_ARROW_SCHEMA`). There is no shared schema file or generated conformance test.
+- Added `RefStore` port and `LocalRefStore::compare_and_swap` (exclusive `O_EXCL` `.refs.lock` + RAII `Drop` guard + strict CAS check) (`src/manifest.rs`).
+- Added `commit_entries_cas` (strict CAS even when `expected_parent = None`), updated `Lakehouse::compact_v3_at` with an 8-attempt CAS rebase loop on `RefConflict`, and replaced TOCTOU `next_part_path`/`.parquet.tmp` with unique uuid temp files + `hard_link`/`O_EXCL` slot reservation (`write_unique_part`) (`src/lakehouse.rs`).
+- Aligned `entry_sort_cmp` with Python `tantra-data` `_entry_sort_key`; verified via `tests/manifest_cas_and_concurrency.rs`.
 
-## Why
+## What remains (cross-repo Wave 4 / `tantra-data` SSOT)
 
-The stated deployment is a recorder daemon next to a cron ingest. Concurrent writers can lose a commit or corrupt a partition; schema drift breaks the other language's reader at runtime only.
-
-## How to close it
-
-1. Designate `tantra-data` as catalog schema owner: publish `schemas/lakehouse_v3/*.json` (Arrow field lists plus canonicalisation golden vectors) consumed by both sides.
-2. Add `RefStore::compare_and_swap` (O_EXCL lock file, or object-store conditional put) used by both writers.
-3. Use unique temp names (uuid) and `O_EXCL`/link for part files.
-4. Add a cross-language golden test in CI: Rust writes, Python reads, and the reverse.
-
-**Verification**: concurrent-writer test in `crates/tantra-market-store/tests/` (two committers, both commits reachable); canonical-JSON golden vectors; cross-language fixture round-trip. Gates: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `make check`, targeted `cargo test -p tantra-market-store --profile prod`, `make prod`.
+1. Publish canonical `schemas/lakehouse_v3/*.json` (Arrow field lists + canonical-JSON golden vectors) in `tantra-data` and consume them from `tantra-market-store` so schemas cannot drift (`rust` `lakehouse.rs` / `derivatives.rs` vs `tantra-data`).
+2. Add an `object_store`-backed conditional-put `RefStore` adapter (paired with gap [0013](0013-store-memory-bounds-and-object-store.md)).
+3. Add a cross-language CI round-trip test (Rust writes, Python reads, and reverse).
 
 ## Related
 
-- Root gap 0018 (manifest/ref contract); `tantra-data/docs/gaps/0027-bridge-export-drops-datasets-from-main.md`, `tantra-data/docs/gaps/0028-ref-cas-and-catalog-locking.md`.
-- Closed gap 0008 (resolver/compaction) did not cover write concurrency.
-- [0013](0013-store-memory-bounds-and-object-store.md) (object-store conditional put).
+- Root gap `0018` (manifest/ref contract); `tantra-data` closed gap `0028` (`O_EXCL` ref CAS & lock on Python side).

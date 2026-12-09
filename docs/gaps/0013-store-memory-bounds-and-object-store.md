@@ -1,31 +1,19 @@
-# 0013 — Tick/OI/instrument stores load whole datasets into RAM, block at open, and have no object-store abstraction
+# 0013 — Tick/OI/instrument stores need remote `object_store` adapter and row-group pushdown
 
-**Status**: open
-**Filed**: 2026-11-23 — workspace design review (root plan 0021) · **Kind**: deployment · **Severity**: high
+**Status**: open (**partially implemented 2026-12-09**, `21083ba`)
+**Filed**: 2026-11-23 — workspace design review (root plan 0021) · **Kind**: deployment · **Severity**: medium
 **Plan**: [0006](../plans/0006-design-review-2026-11.md)
 
-## What's stubbed or hardcoded
+## Implemented (`21083ba`)
 
-- `crates/tantra-market-store/src/parquet_ticks.rs:134-150` `open()` reads every `*.parquet` under `ticks/` into `Vec<QuoteTick>/Vec<TradeTick>/Vec<DepthTick>`. `read_quotes` (`crates/tantra-market-store/src/parquet_ticks.rs:191-201`) is a linear scan with `.cloned()`. There is no date/instrument pruning although the Hive layout (`exchange=/date=/symbol.parquet`, `crates/tantra-market-store/src/lakehouse.rs:1012-1035`) allows it.
-- `crates/tantra-market-store/src/open_interest.rs:218-250` eagerly loads all OI files into a `BTreeMap`; `crates/tantra-market-store/src/instruments.rs:130` (`open`) eagerly `read_dir`s the whole catalog (`:194`).
-- 20+ direct `std::fs::File::open/read_dir` call sites across `crates/tantra-market-store/src`; no `ObjectStore`/`opendal` trait. Only `recorder.rs:137` uses `spawn_blocking`. `open()` is called from async bootstrap (runtime `market_feed.rs`).
-- `Cargo.toml` has `arrow`/`parquet` but no `object_store`; paths are `&Path` everywhere.
+- Removed `tantra-agent-analytics` dependency (`tests/no_agent_dependency_tests.rs`).
+- Added `LakehouseFs` port (`list`, `get_bytes`, `get_range`, `put_atomic`, `put_if_absent`, `exists`) with `LocalFs` (path-traversal-safe) and `MemoryLakehouseFs` (`src/storage.rs`).
+- Added `ByteLruCache<K, V>` enforcing `current_bytes() <= max_bytes()` with LRU eviction counters.
+- Added Hive/date/symbol-pruned lazy readers (`open_lazy*`, `open_async`, `open_fs`) with `spawn_blocking` parquet decode across `ParquetTickStore`, `ParquetOpenInterestStore`, `CatalogInstrumentMaster`, and `LakehouseDerivativesReader` (`tests/storage_and_lazy_readers.rs`, `tests/derivatives_readers.rs`).
 
-## Why
+## What remains
 
-One month of NSE F&O full-depth ticks is tens of GB: `ParquetTickStore::open` will OOM or stall startup. A Kubernetes replica with ephemeral disk, or an S3/GCS-backed lakehouse (the `tantra-data` object layout), cannot be read at all. Breaks the bounded-memory intent of `.agents/rules/scalability-and-concurrency.md` §2-3.
+1. Add a concrete `object_store` crate (S3/GCS) adapter implementing `LakehouseFs` (`object_store` is not yet in `Cargo.lock`).
+2. Add intra-file Parquet row-group / statistics predicate pushdown for multi-MB single partitions alongside Hive partition pruning.
 
-## How to close it
-
-1. Introduce a `LakehouseFs` port (`list(prefix)`, `get_range`, `put_atomic`) with a `LocalFs` impl and an `object_store`-backed impl.
-2. Make readers lazy: resolve partitions from manifest entries (`min_ts`/`max_ts` already recorded in `ManifestEntry`), stream row groups with parquet predicate pushdown.
-3. Add an LRU cache bounded by bytes.
-4. Run blocking decode in `spawn_blocking`.
-
-**Verification**: temp-dir partition-pruning test; memory-bound test with large synthetic fixtures; object-store parity test against `LocalFs`. Gates: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `make check`, targeted `cargo test -p tantra-market-store --profile prod`, `make prod`.
-
-## Related
-
-- Root plan 0019 P2.6 (projection generic) covers this only partially; root plan 0022 (data at scale).
-- [0014](0014-lakehouse-writer-ref-cas.md) (object stores need conditional-put commit).
-- `tantra-market-store` still depends on `tantra-agent-analytics` (root plan 0019 P4.2), which blocks edge/WASM reader builds.
+**Verification**: `object_store` parity test against `LocalFs` / `MemoryLakehouseFs`; row-group skip count test; `cargo clippy --workspace --all-targets --profile prod -- -D warnings`, `make prod`.

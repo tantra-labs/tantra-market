@@ -1,45 +1,30 @@
 # 0003 — Real broker WebSocket feed implementations
 
-**Status**: open — **feature tracker, 2 of 5 shipped 2026-11-13 (T3.3)**.
+**Status**: open — **feature tracker, 2 of 5 shipped 2026-11-13 (T3.3); hardened 2026-12-09 (`45df1d8`)**.
 
 Cross-reference: root gap `docs/gaps/0001-market-broker-feed-stubs.md`
 (provider repo `tantra-market`).
 
 ## What's real
 
-Two broker adapters are now real `MarketDataFeed` implementations built on
+Two broker adapters are real `MarketDataFeed` implementations built on
 `tantra-market-core`'s `WsClient`/`SymbolMapper`/`ReconnectionManager`, each with
-golden-byte-tested wire decoders:
+golden-byte-tested wire decoders, exact-`Decimal` JSON snapshot parsing,
+tick-rounded binary decode, injected `FeedClock`/`FeedCancellation`,
+per-subscriber `CoalescingTickBuffer` fan-out, and per-broker `QuoteRateLimiter`
+with `429 Retry-After` backoff (`45df1d8`):
 
-| Broker | Crate | Wire protocol | Commit |
+| Broker | Crate | Wire protocol | Commits |
 |---|---|---|---|
-| Dhan | `tantra-market-dhan` | DhanHQ v2 Live Market Feed (JSON requests, little-endian binary ticker/quote/OI/prev-close/full/disconnect packets) | `fb82571` |
-| Zerodha | `tantra-market-zerodha` | Kite Connect 3 ticker (JSON requests, binary frames: ltp 8 / instrument quote 44 / full 184, index quote 28 / full 32) | `ad79205` |
-
-Both normalize every price/quantity to exact `Decimal` before it enters a
-canonical `Tick` (the adapter-boundary float exception, documented in each
-crate). Live verification against real credentials is a manual follow-on for
-each (the Dhan credentials are available; the decoders are unit-verified
-against the documented wire format).
+| Dhan | `tantra-market-dhan` | DhanHQ v2 Live Market Feed (LE binary ticker/quote/OI/prev-close/full/disconnect + REST LTP snapshot) | `fb82571`, `45df1d8` |
+| Zerodha | `tantra-market-zerodha` | Kite Connect 3 ticker (binary frames: ltp 8 / quote 44 / full 184, index quote 28 / full 32 + REST LTP snapshot) | `ad79205`, `45df1d8` |
 
 ## What remains
 
-The empty stub crates for **Upstox**, **Fyers** and **Angel One** were removed
-2026-11-13 (root plan 0003 Phase 1). Per gap-tracking §4, they are re-added as
-real crates **only** when their WS wire protocols are actually implemented,
-mirroring `tantra-market-dhan`/`tantra-market-zerodha` (protocol module +
-`MarketDataFeed` impl + golden-byte tests + REST snapshot path):
+Empty stub crates for **Upstox**, **Fyers**, and **Angel One** were removed
+2026-11-13 (root plan 0003 Phase 1) and are re-added only when their WS wire
+protocols + REST snapshot paths are implemented:
 
-1. **Upstox** — binary WebSocket feed (ticker/quote/full modes); protocol
-   documented at upstox.com developer docs; implement the decoder + crate.
-2. **Fyers** — v3 Data Socket is JSON-text (`sf`/`if` equity/option/index
-   messages are fully documented); the **raw subscribe request** is only
-   exposed through the official `fyers_apiv3` SDK, so the wire request shape
-   must be captured from that SDK before the crate can be correct.
-3. **Angel One** — SmartAPI 2.0 WebSocket (compressed/JSON tick payloads);
-   protocol documented at smartapi.angelbroking.com.
-
-## Verification
-
-`cargo check --workspace --profile prod` passes with the two real crates and
-without the remaining three; `make test` green on the market workspace.
+1. **Upstox** — binary WebSocket feed (ticker/quote/full modes).
+2. **Fyers** — v3 Data Socket (`sf`/`if` JSON-text payloads; raw subscribe request captured from `fyers_apiv3`).
+3. **Angel One** — SmartAPI 2.0 WebSocket (compressed/JSON tick payloads).
