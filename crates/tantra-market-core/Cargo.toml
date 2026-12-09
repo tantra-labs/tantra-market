@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 tantra-core.workspace = true
+tantra-market-compute.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 futures.workspace = true

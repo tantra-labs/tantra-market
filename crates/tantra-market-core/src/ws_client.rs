@@ -4,8 +4,8 @@
 //! automated heartbeat ping/pong with RTT tracking, dead-connection timeout
 //! detection inside the I/O select loop, bounded exponential backoff reconnection
 //! with jitter and max-attempt termination, dynamic [`WsHandshake`] auth refresh,
-//! `on_connected` subscription replay/reconciliation hooks, and redacted URL/error
-//! logging.
+//! `on_connected` subscription replay/reconciliation hooks, cooperative
+//! [`FeedCancellation`], injected [`FeedClock`], and redacted URL/error logging.
 
 use std::fmt;
 use std::sync::Arc;
@@ -31,6 +31,104 @@ const OUTGOING_CHANNEL_CAPACITY: usize = 1024;
 
 /// Result type for WebSocket operations.
 pub type WsResult<T> = Result<T, WsError>;
+
+/// Wall-clock source injected into market-data transports so timestamps and
+/// tick-age telemetry never require unmockable `Utc::now()` calls.
+pub trait FeedClock: Send + Sync + fmt::Debug {
+    /// Current wall-clock UTC instant.
+    fn now(&self) -> DateTime<Utc>;
+}
+
+/// Default production [`FeedClock`] backed by [`Utc::now`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemFeedClock;
+
+impl FeedClock for SystemFeedClock {
+    fn now(&self) -> DateTime<Utc> {
+        Utc::now()
+    }
+}
+
+/// Deterministic [`FeedClock`] for tests and replay harnesses.
+#[derive(Debug, Clone)]
+pub struct FixedFeedClock {
+    now_ms: Arc<AtomicI64>,
+}
+
+impl FixedFeedClock {
+    /// Construct a clock pinned to `initial`.
+    pub fn new(initial: DateTime<Utc>) -> Self {
+        Self {
+            now_ms: Arc::new(AtomicI64::new(initial.timestamp_millis())),
+        }
+    }
+
+    /// Pin the clock to a new instant.
+    pub fn set(&self, next: DateTime<Utc>) {
+        self.now_ms
+            .store(next.timestamp_millis(), Ordering::Release);
+    }
+
+    /// Advance the clock forward by `delta`.
+    pub fn advance(&self, delta: Duration) {
+        let add_ms = i64::try_from(delta.as_millis()).unwrap_or(i64::MAX);
+        self.now_ms.fetch_add(add_ms, Ordering::AcqRel);
+    }
+}
+
+impl FeedClock for FixedFeedClock {
+    fn now(&self) -> DateTime<Utc> {
+        let ms = self.now_ms.load(Ordering::Acquire);
+        DateTime::from_timestamp_millis(ms).unwrap_or(DateTime::UNIX_EPOCH)
+    }
+}
+
+/// Cooperative cancellation signal for background WebSocket/decode feed tasks.
+///
+/// Built on `tokio::sync::watch` so clones share cancellation state and
+/// [`FeedCancellation::cancelled`] is cancel-safe inside `tokio::select!`.
+#[derive(Debug, Clone)]
+pub struct FeedCancellation {
+    tx: Arc<watch::Sender<bool>>,
+    rx: watch::Receiver<bool>,
+}
+
+impl Default for FeedCancellation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FeedCancellation {
+    /// Create a fresh, uncancelled signal.
+    pub fn new() -> Self {
+        let (tx, rx) = watch::channel(false);
+        Self {
+            tx: Arc::new(tx),
+            rx,
+        }
+    }
+
+    /// Trigger cooperative cancellation for all handles cloned from this signal.
+    pub fn cancel(&self) {
+        let _ = self.tx.send(true);
+    }
+
+    /// Returns `true` if cancellation has already been requested.
+    pub fn is_cancelled(&self) -> bool {
+        *self.rx.borrow()
+    }
+
+    /// Cancel-safe future resolving once cancellation is triggered.
+    pub async fn cancelled(&self) {
+        let mut rx = self.rx.clone();
+        while !*rx.borrow_and_update() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+}
 
 /// Async callback invoked after every successful WebSocket handshake.
 ///
@@ -210,10 +308,6 @@ pub fn sanitize_error_text(err_msg: &str, raw_url: &str, extra_secrets: &[&str])
 }
 
 /// Compute bounded exponential backoff duration for a 1-based reconnect `attempt`.
-///
-/// Uses pure integer millisecond arithmetic with jitter (`jitter_bps` in `0..=10_000`
-/// mapping linearly to `[0.50, 1.00]` of the exponential cap). Always returns at
-/// least `1s` (`Duration::from_secs(1)`) and at most `max_delay_secs.max(1)`.
 pub fn compute_backoff_duration(
     attempt: u32,
     initial_delay_secs: u64,
@@ -239,6 +333,8 @@ pub struct WsHealthSnapshot {
     pub last_heartbeat: Option<DateTime<Utc>>,
     /// Measured ping/pong round-trip latency in milliseconds, if observed.
     pub rtt_ms: Option<u64>,
+    /// Elapsed wall-clock duration since the last incoming frame/tick was observed.
+    pub last_tick_age: Option<Duration>,
     /// Number of incoming messages dropped due to bounded downstream saturation.
     pub dropped_count: u64,
     /// Total reconnection attempts started since client creation/connect.
@@ -248,6 +344,7 @@ pub struct WsHealthSnapshot {
 struct WsHealthCounters {
     connected: AtomicBool,
     last_heartbeat_ms: AtomicI64,
+    last_tick_ms: AtomicI64,
     rtt_ms: AtomicI64,
     dropped_count: AtomicU64,
     reconnect_count: AtomicU64,
@@ -258,6 +355,7 @@ impl Default for WsHealthCounters {
         Self {
             connected: AtomicBool::new(false),
             last_heartbeat_ms: AtomicI64::new(-1),
+            last_tick_ms: AtomicI64::new(-1),
             rtt_ms: AtomicI64::new(-1),
             dropped_count: AtomicU64::new(0),
             reconnect_count: AtomicU64::new(0),
@@ -266,15 +364,24 @@ impl Default for WsHealthCounters {
 }
 
 impl WsHealthCounters {
-    fn snapshot(&self) -> WsHealthSnapshot {
+    fn snapshot(&self, now: DateTime<Utc>) -> WsHealthSnapshot {
         let hb_ms = self.last_heartbeat_ms.load(Ordering::Acquire);
+        let tick_ms = self.last_tick_ms.load(Ordering::Acquire);
         let rtt = self.rtt_ms.load(Ordering::Acquire);
+        let last_tick_age = if tick_ms >= 0 {
+            let age_ms = u64::try_from(now.timestamp_millis().saturating_sub(tick_ms).max(0))
+                .unwrap_or(u64::MAX);
+            Some(Duration::from_millis(age_ms))
+        } else {
+            None
+        };
         WsHealthSnapshot {
             connected: self.connected.load(Ordering::Acquire),
             last_heartbeat: (hb_ms >= 0)
                 .then(|| DateTime::from_timestamp_millis(hb_ms))
                 .flatten(),
             rtt_ms: (rtt >= 0).then_some(rtt as u64),
+            last_tick_age,
             dropped_count: self.dropped_count.load(Ordering::Acquire),
             reconnect_count: self.reconnect_count.load(Ordering::Acquire),
         }
@@ -293,6 +400,11 @@ impl WsHealthCounters {
         }
     }
 
+    fn record_tick(&self, now: DateTime<Utc>) {
+        self.last_tick_ms
+            .store(now.timestamp_millis(), Ordering::Release);
+    }
+
     fn inc_dropped(&self) {
         self.dropped_count.fetch_add(1, Ordering::Relaxed);
     }
@@ -304,6 +416,7 @@ impl WsHealthCounters {
     fn reset(&self) {
         self.connected.store(false, Ordering::Release);
         self.last_heartbeat_ms.store(-1, Ordering::Release);
+        self.last_tick_ms.store(-1, Ordering::Release);
         self.rtt_ms.store(-1, Ordering::Release);
         self.dropped_count.store(0, Ordering::Release);
         self.reconnect_count.store(0, Ordering::Release);
@@ -371,10 +484,13 @@ impl WsMessageSink {
 }
 
 /// Shared WebSocket client with dynamic handshake, heartbeat RTT, dead-connection
-/// timeout, jittered backoff, and `on_connected` subscription replay hook.
+/// timeout, jittered backoff, injected [`FeedClock`], [`FeedCancellation`], and
+/// `on_connected` subscription replay hook.
 pub struct WsClient {
     config: WsConfig,
     handshake: Arc<dyn WsHandshake>,
+    clock_tx: watch::Sender<Arc<dyn FeedClock>>,
+    _clock_rx: watch::Receiver<Arc<dyn FeedClock>>,
     state: Arc<RwLock<WsConnectionState>>,
     state_watch_tx: watch::Sender<WsConnectionState>,
     tx: Arc<tokio::sync::Mutex<Option<mpsc::Sender<WsOutMessage>>>>,
@@ -382,6 +498,7 @@ pub struct WsClient {
     last_message: Arc<RwLock<Option<Instant>>>,
     on_connected: Arc<std::sync::Mutex<Option<OnConnectedHook>>>,
     health: Arc<WsHealthCounters>,
+    cancel: Arc<tokio::sync::Mutex<FeedCancellation>>,
     reconnect_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
@@ -409,9 +526,12 @@ impl WsClient {
     /// Create a new WebSocket client with a dynamic [`WsHandshake`] provider.
     pub fn from_handshake(handshake: Arc<dyn WsHandshake>, config: WsConfig) -> Self {
         let (state_watch_tx, _) = watch::channel(WsConnectionState::Disconnected);
+        let (clock_tx, _clock_rx) = watch::channel(Arc::new(SystemFeedClock) as Arc<dyn FeedClock>);
         Self {
             config,
             handshake,
+            clock_tx,
+            _clock_rx,
             state: Arc::new(RwLock::new(WsConnectionState::Disconnected)),
             state_watch_tx,
             tx: Arc::new(tokio::sync::Mutex::new(None)),
@@ -419,8 +539,31 @@ impl WsClient {
             last_message: Arc::new(RwLock::new(None)),
             on_connected: Arc::new(std::sync::Mutex::new(None)),
             health: Arc::new(WsHealthCounters::default()),
+            cancel: Arc::new(tokio::sync::Mutex::new(FeedCancellation::new())),
             reconnect_task: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    /// Override the wall-clock source used for heartbeats, frame timestamps, and `last_tick_age`.
+    #[must_use]
+    pub fn with_clock(self, clock: Arc<dyn FeedClock>) -> Self {
+        self.set_clock(clock);
+        self
+    }
+
+    /// Replace the wall-clock source even after `WsClient` is shared behind an `Arc`.
+    pub fn set_clock(&self, clock: Arc<dyn FeedClock>) {
+        let _ = self.clock_tx.send_replace(clock);
+    }
+
+    /// Access the configured [`FeedClock`].
+    pub fn clock(&self) -> Arc<dyn FeedClock> {
+        self.clock_tx.borrow().clone()
+    }
+
+    /// Record an observed tick timestamp for `last_tick_age` health telemetry.
+    pub fn record_tick(&self, now: DateTime<Utc>) {
+        self.health.record_tick(now);
     }
 
     /// Register a callback executed after every successful connection or reconnection.
@@ -435,9 +578,10 @@ impl WsClient {
         self.state_watch_tx.subscribe()
     }
 
-    /// Lock-free snapshot of connection health, heartbeat timestamp, RTT, and counters.
+    /// Lock-free snapshot of connection health, heartbeat timestamp, RTT, tick age, and counters.
     pub fn health_snapshot(&self) -> WsHealthSnapshot {
-        self.health.snapshot()
+        let now = self.clock().now();
+        self.health.snapshot(now)
     }
 
     /// Get the current connection state.
@@ -508,27 +652,28 @@ impl WsClient {
     }
 
     /// Connect to the WebSocket server using an unbounded incoming message channel.
-    ///
-    /// Spawns a background task handling connection, heartbeat, dead-connection detection,
-    /// dynamic handshake auth refresh, `on_connected` hooks, and exponential backoff
-    /// reconnection. Returns immediately; use [`Self::state`] or [`Self::subscribe_state`]
-    /// to observe state changes.
     pub async fn connect(&self, msg_tx: mpsc::UnboundedSender<WsMessage>) -> WsResult<()> {
         self.start_loop(WsMessageSink::Unbounded(msg_tx)).await
     }
 
     /// Connect to the WebSocket server using a bounded incoming message channel.
-    ///
-    /// When the downstream receiver falls behind and the channel is full, incoming
-    /// frames increment [`WsHealthSnapshot::dropped_count`] rather than stalling the
-    /// WebSocket I/O loop.
     pub async fn connect_bounded(&self, msg_tx: mpsc::Sender<WsMessage>) -> WsResult<()> {
         self.start_loop(WsMessageSink::Bounded(msg_tx)).await
     }
 
     async fn start_loop(&self, sink: WsMessageSink) -> WsResult<()> {
+        {
+            self.cancel.lock().await.cancel();
+        }
         self.abort_reconnect_task();
         self.health.reset();
+
+        let loop_cancel = {
+            let fresh = FeedCancellation::new();
+            let mut guard = self.cancel.lock().await;
+            *guard = fresh.clone();
+            fresh
+        };
 
         {
             let mut ms = self.msg_sink.lock().await;
@@ -536,6 +681,7 @@ impl WsClient {
         }
 
         let handshake = self.handshake.clone();
+        let clock_rx = self.clock_tx.subscribe();
         let config = self.config.clone();
         let state = self.state.clone();
         let state_watch_tx = self.state_watch_tx.clone();
@@ -550,9 +696,22 @@ impl WsClient {
             let mut has_connected_once = false;
 
             loop {
+                if loop_cancel.is_cancelled() {
+                    health.set_connected(false);
+                    set_state(&state, &state_watch_tx, WsConnectionState::Disconnected).await;
+                    break;
+                }
+
                 set_state(&state, &state_watch_tx, WsConnectionState::Connecting).await;
 
-                let prepared = handshake.prepare().await;
+                let prepared = tokio::select! {
+                    res = handshake.prepare() => res,
+                    _ = loop_cancel.cancelled() => {
+                        health.set_connected(false);
+                        set_state(&state, &state_watch_tx, WsConnectionState::Disconnected).await;
+                        break;
+                    }
+                };
                 let connect_attempt = match prepared {
                     Ok(target) => {
                         let safe_url = redact_url(&target.url);
@@ -561,12 +720,18 @@ impl WsClient {
                         match build_client_request(&target) {
                             Ok(req) => {
                                 let ws_cfg = build_ws_protocol_config(&config);
-                                connect_async_with_config(req, Some(ws_cfg), false)
-                                    .await
-                                    .map(|(stream, _)| (stream, safe_url))
-                                    .map_err(|e| {
-                                        sanitize_error_text(&e.to_string(), &target.url, &secrets)
-                                    })
+                                tokio::select! {
+                                    res = connect_async_with_config(req, Some(ws_cfg), true) => res
+                                        .map(|(stream, _)| (stream, safe_url))
+                                        .map_err(|e| {
+                                            sanitize_error_text(&e.to_string(), &target.url, &secrets)
+                                        }),
+                                    _ = loop_cancel.cancelled() => {
+                                        health.set_connected(false);
+                                        set_state(&state, &state_watch_tx, WsConnectionState::Disconnected).await;
+                                        break;
+                                    }
+                                }
                             }
                             Err(e) => {
                                 Err(sanitize_error_text(&e.to_string(), &target.url, &secrets))
@@ -603,20 +768,35 @@ impl WsClient {
                             *lm = Some(Instant::now());
                         }
                         health.set_connected(true);
-                        health.record_heartbeat(Utc::now(), None);
+                        let now_utc = clock_rx.borrow().clone().now();
+                        health.record_heartbeat(now_utc, None);
                         set_state(&state, &state_watch_tx, WsConnectionState::Connected).await;
 
                         let hook = on_connected.lock().ok().and_then(|g| g.clone());
                         let hook_ok = if let Some(cb) = hook {
-                            if let Err(e) = cb(is_reconnect).await {
-                                warn!("WebSocket on_connected hook failed: {}", e);
-                                false
-                            } else {
-                                true
+                            tokio::select! {
+                                res = cb(is_reconnect) => {
+                                    if let Err(e) = res {
+                                        warn!("WebSocket on_connected hook failed: {}", e);
+                                        false
+                                    } else {
+                                        true
+                                    }
+                                }
+                                _ = loop_cancel.cancelled() => false,
                             }
                         } else {
                             true
                         };
+
+                        if loop_cancel.is_cancelled() {
+                            let mut t = tx.lock().await;
+                            *t = None;
+                            health.set_connected(false);
+                            set_state(&state, &state_watch_tx, WsConnectionState::Disconnected)
+                                .await;
+                            break;
+                        }
 
                         if hook_ok
                             && let Err(e) = run_ws_loop(
@@ -626,9 +806,19 @@ impl WsClient {
                                 sink,
                                 last_message.clone(),
                                 health.clone(),
+                                clock_rx.clone(),
+                                loop_cancel.clone(),
                             )
                             .await
                         {
+                            if loop_cancel.is_cancelled() {
+                                let mut t = tx.lock().await;
+                                *t = None;
+                                health.set_connected(false);
+                                set_state(&state, &state_watch_tx, WsConnectionState::Disconnected)
+                                    .await;
+                                break;
+                            }
                             warn!("WebSocket loop error: {}", e);
                         }
 
@@ -642,6 +832,12 @@ impl WsClient {
                         warn!("WebSocket connect failed: {}", safe_err);
                         health.set_connected(false);
                     }
+                }
+
+                if loop_cancel.is_cancelled() {
+                    health.set_connected(false);
+                    set_state(&state, &state_watch_tx, WsConnectionState::Disconnected).await;
+                    break;
                 }
 
                 consecutive_failures = consecutive_failures.saturating_add(1);
@@ -674,7 +870,14 @@ impl WsClient {
                     config.max_reconnect_delay_secs,
                     jitter_bps,
                 );
-                tokio::time::sleep(delay).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = loop_cancel.cancelled() => {
+                        health.set_connected(false);
+                        set_state(&state, &state_watch_tx, WsConnectionState::Disconnected).await;
+                        break;
+                    }
+                }
             }
         });
 
@@ -692,9 +895,19 @@ impl WsClient {
         }
     }
 
-    /// Disconnect and stop the reconnect task.
+    /// Disconnect and stop the reconnect task cooperatively (aborting if still joined).
     pub async fn disconnect(&self) {
-        self.abort_reconnect_task();
+        {
+            self.cancel.lock().await.cancel();
+        }
+        let handle = self
+            .reconnect_task
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(handle) = handle {
+            let _ = tokio::time::timeout(Duration::from_millis(200), handle).await;
+        }
         self.health.set_connected(false);
         set_state(
             &self.state,
@@ -776,6 +989,7 @@ fn build_ws_protocol_config(config: &WsConfig) -> WebSocketConfig {
 
 /// Run the WebSocket message loop with heartbeat ping/pong RTT tracking and
 /// active dead-connection timeout enforcement.
+#[allow(clippy::too_many_arguments)]
 async fn run_ws_loop(
     ws_stream: WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
     mut out_rx: mpsc::Receiver<WsOutMessage>,
@@ -783,6 +997,8 @@ async fn run_ws_loop(
     msg_sink: WsMessageSink,
     last_message: Arc<RwLock<Option<Instant>>>,
     health: Arc<WsHealthCounters>,
+    clock_rx: watch::Receiver<Arc<dyn FeedClock>>,
+    cancel: FeedCancellation,
 ) -> WsResult<()> {
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
     let hb_dur = Duration::from_secs(config.heartbeat_interval_secs.max(1));
@@ -797,6 +1013,10 @@ async fn run_ws_loop(
 
     loop {
         tokio::select! {
+            _ = cancel.cancelled() => {
+                let _ = ws_tx.send(Message::Close(None)).await;
+                return Err(WsError::Closed("cancelled".into()));
+            }
             // Active dead-connection deadline (only reset on incoming server frames)
             _ = &mut dead_sleep => {
                 return Err(WsError::Transport(format!(
@@ -809,48 +1029,54 @@ async fn run_ws_loop(
                 match msg {
                     Some(Ok(Message::Binary(data))) => {
                         let now = Instant::now();
+                        let wall_now = clock_rx.borrow().clone().now();
                         {
                             let mut lm = last_message.write().await;
                             *lm = Some(now);
                         }
                         dead_sleep.as_mut().reset(now + dead_dur);
+                        health.record_tick(wall_now);
                         msg_sink.send_incoming(
                             WsMessage {
                                 payload: data,
                                 is_binary: true,
-                                received_at: Utc::now(),
+                                received_at: wall_now,
                             },
                             &health,
                         );
                     }
                     Some(Ok(Message::Text(text))) => {
                         let now = Instant::now();
+                        let wall_now = clock_rx.borrow().clone().now();
                         {
                             let mut lm = last_message.write().await;
                             *lm = Some(now);
                         }
                         dead_sleep.as_mut().reset(now + dead_dur);
+                        health.record_tick(wall_now);
                         msg_sink.send_incoming(
                             WsMessage {
                                 payload: text.into_bytes(),
                                 is_binary: false,
-                                received_at: Utc::now(),
+                                received_at: wall_now,
                             },
                             &health,
                         );
                     }
                     Some(Ok(Message::Ping(data))) => {
                         let now = Instant::now();
+                        let wall_now = clock_rx.borrow().clone().now();
                         let _ = ws_tx.send(Message::Pong(data)).await;
                         {
                             let mut lm = last_message.write().await;
                             *lm = Some(now);
                         }
                         dead_sleep.as_mut().reset(now + dead_dur);
-                        health.record_heartbeat(Utc::now(), None);
+                        health.record_heartbeat(wall_now, None);
                     }
                     Some(Ok(Message::Pong(_))) => {
                         let now = Instant::now();
+                        let wall_now = clock_rx.borrow().clone().now();
                         {
                             let mut lm = last_message.write().await;
                             *lm = Some(now);
@@ -860,7 +1086,7 @@ async fn run_ws_loop(
                             u64::try_from(now.saturating_duration_since(sent).as_millis())
                                 .unwrap_or(u64::MAX)
                         });
-                        health.record_heartbeat(Utc::now(), rtt);
+                        health.record_heartbeat(wall_now, rtt);
                     }
                     Some(Ok(Message::Frame(_))) => {
                         let now = Instant::now();

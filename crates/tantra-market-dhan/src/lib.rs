@@ -8,19 +8,19 @@
 //! - Subscribe/unsubscribe are chunked at 100 instruments per JSON message and keyed by
 //!   [`Mode`]: `Ltp` → ticker (15), `Quote` → quote (17), `Full` → full (21).
 //! - Decoded packets are normalized to canonical [`Tick`]s: ticker/quote → `Tick::Ltp`,
-//!   full → `Tick::Depth` (5 levels). OI and prev-close packets are *not* ticks; wiring
-//!   them into the OI snapshot store (`tantra-market/docs/gaps/0002`) is a documented
-//!   follow-on.
+//!   full → `Tick::Depth` (5 levels).
 //! - Reconnects refresh credentials dynamically via [`TokenProvider`], replay active
 //!   subscriptions from [`ReconnectionManager`], and invoke REST [`MarketDataFeed::fetch_snapshot`]
-//!   reconciliation to fill missed ticks.
+//!   reconciliation (rate-limited via [`QuoteRateLimiter`], single `Retry-After` retry on 429).
 //!
-//! # Zero-floats note
+//! # Zero-floats & timestamps note
 //!
-//! Dhan transmits prices as `f32` floats (a documented exception to the zero-floats
-//! policy, confined to this adapter's boundary): every price/quantity is converted to an
-//! exact `rust_decimal::Decimal`-backed `Price`/`Quantity` before it is placed in a
-//! canonical `Tick`. No float crosses into domain code.
+//! - Binary wire prices arrive as `f32` and are validated finite & non-negative via
+//!   `tantra_market_core::wire::decode_f64_wire_price` (returning `MdError::Decode` on `NaN`,
+//!   infinity, or negative prices).
+//! - REST snapshot JSON bodies are parsed via `RawJsonValue` directly from number lexemes
+//!   into exact `Decimal` without ever routing through `f64`, extracting broker timestamps
+//!   (or HTTP `Date`, else `DateTime::UNIX_EPOCH`; never `Utc::now()`).
 
 pub mod protocol;
 
@@ -37,20 +37,23 @@ use protocol::{
     DhanInstrument, ExchangeSegment, FeedPacket, ResponseHeader, request, subscribe_json,
 };
 use rust_decimal::Decimal;
-use tantra_core::{DepthLevel, Exchange, InstrumentId, Price, Quantity, Tick};
+use tantra_core::{DepthLevel, Exchange, InstrumentId, Quantity, Tick};
+use tantra_market_core::wire::{RawJsonValue, decode_f64_wire_price, parse_broker_timestamp};
 use tantra_market_core::{
-    ConnectionStatus, DEFAULT_SNAPSHOT_TIMEOUT, FeedHealth, MarketDataFeed, MdError, Mode,
-    ReconnectionManager, StaticTokenProvider, Subscription, SymbolMapper, TokenProvider, WsClient,
-    WsConfig, WsConnectTarget, WsError, WsHandshake, WsResult, snapshot_status_error,
-    snapshot_transport_error,
+    BackpressurePolicy, ConnectionStatus, DEFAULT_SNAPSHOT_TIMEOUT, FanoutSubscribers,
+    FeedCancellation, FeedClock, FeedHealth, FeedShardConfig, MarketDataFeed, MdError, Mode,
+    QuoteRateLimiter, ReconnectionManager, StaticTokenProvider, Subscription, SymbolMapper,
+    SystemFeedClock, TokenProvider, WsClient, WsConfig, WsConnectTarget, WsError, WsHandshake,
+    WsResult, partition_subscriptions, snapshot_status_error, snapshot_transport_error,
 };
-use tokio::sync::{RwLock, broadcast, mpsc};
-use tokio_stream::StreamExt;
-use tokio_stream::wrappers::BroadcastStream;
+use tokio::sync::{RwLock, mpsc};
 use tracing::{debug, warn};
 
 /// Bounded internal frame queue capacity between [`WsClient`] and decode task.
 const DECODE_QUEUE_CAPACITY: usize = 16_384;
+
+/// Maximum instruments sent in a single Dhan REST market-quote request.
+const REST_SNAPSHOT_CHUNK: usize = 1_000;
 
 /// The official DhanHQ v2 market-feed WebSocket endpoint.
 pub const DEFAULT_WS_URL: &str = "wss://api-feed.dhan.co";
@@ -91,10 +94,13 @@ pub struct DhanFeed {
     snapshot_timeout_ms: Arc<AtomicU64>,
     token_provider: Arc<dyn TokenProvider>,
     static_token: Option<Arc<StaticTokenProvider>>,
+    clock: Arc<dyn FeedClock>,
+    rate_limiter: Arc<QuoteRateLimiter>,
     ws_client: Arc<WsClient>,
     mapper: Arc<RwLock<SymbolMapper>>,
     reconnection: Arc<ReconnectionManager>,
-    ticks: broadcast::Sender<Tick>,
+    subscribers: Arc<FanoutSubscribers>,
+    decode_cancel: Arc<tokio::sync::Mutex<FeedCancellation>>,
     decode_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
@@ -128,15 +134,12 @@ impl Drop for DhanFeed {
 }
 
 impl DhanFeed {
-    /// Creates a feed for a Dhan `client_id`/`access_token`.
+    /// Creates a feed for a Dhan `client_id`/`access_token` pair.
     pub fn new(client_id: impl Into<String>, access_token: impl Into<String>) -> Self {
         Self::with_url(client_id, access_token, DEFAULT_WS_URL)
     }
 
     /// Creates a feed for an explicit WebSocket URL (defaults to [`DEFAULT_WS_URL`]).
-    ///
-    /// The access token and client id are supplied on every handshake via [`WsHandshake`]
-    /// (`?version=2&token=...&clientId=...&authType=2`) and never logged verbatim.
     pub fn with_url(
         client_id: impl Into<String>,
         access_token: impl Into<String>,
@@ -193,87 +196,20 @@ impl DhanFeed {
         let http = reqwest::Client::new();
         let snapshot_timeout_ms =
             Arc::new(AtomicU64::new(DEFAULT_SNAPSHOT_TIMEOUT.as_millis() as u64));
+        let clock: Arc<dyn FeedClock> = Arc::new(SystemFeedClock);
+        let rate_limiter = Arc::new(QuoteRateLimiter::for_dhan());
         let handshake = Arc::new(DhanHandshake {
             client_id: client_id.clone(),
             ws_base_url: ws_base_url.clone(),
             token_provider: token_provider.clone(),
         });
-        let ws_client = Arc::new(WsClient::from_handshake(handshake, ws_config));
+        let ws_client =
+            Arc::new(WsClient::from_handshake(handshake, ws_config).with_clock(clock.clone()));
         let mapper = Arc::new(RwLock::new(SymbolMapper::new()));
         let reconnection = Arc::new(ReconnectionManager::new());
-        let (ticks, _) = broadcast::channel(DECODE_QUEUE_CAPACITY);
+        let subscribers = Arc::new(FanoutSubscribers::default());
 
-        // Register automatic subscription replay + REST snapshot reconciliation hook.
-        let weak_ws = Arc::downgrade(&ws_client);
-        let hook_reconnection = reconnection.clone();
-        let hook_mapper = mapper.clone();
-        let hook_ticks = ticks.clone();
-        let hook_client_id = client_id.clone();
-        let hook_rest_url = rest_quote_url.clone();
-        let hook_token_provider = token_provider.clone();
-        let hook_http = http.clone();
-        let hook_timeout = snapshot_timeout_ms.clone();
-        ws_client.set_on_connected(Arc::new(move |is_reconnect| {
-            let weak_ws = weak_ws.clone();
-            let reconnection = hook_reconnection.clone();
-            let mapper = hook_mapper.clone();
-            let ticks = hook_ticks.clone();
-            let client_id = hook_client_id.clone();
-            let rest_url = hook_rest_url.clone();
-            let token_provider = hook_token_provider.clone();
-            let http = hook_http.clone();
-            let timeout_ms = hook_timeout.clone();
-            Box::pin(async move {
-                let Some(ws) = weak_ws.upgrade() else {
-                    return Ok(());
-                };
-                let subs = reconnection.get_resubscribe_list().await;
-                if subs.is_empty() {
-                    reconnection.set_status(ConnectionStatus::Connected).await;
-                    return Ok(());
-                }
-                if is_reconnect {
-                    reconnection.set_status(ConnectionStatus::Reconciling).await;
-                }
-                send_dhan_subscriptions(&ws, &mapper, &subs)
-                    .await
-                    .map_err(|e| WsError::Transport(e.to_string()))?;
-
-                if is_reconnect {
-                    let mut seen = HashSet::new();
-                    let instruments: Vec<InstrumentId> = subs
-                        .iter()
-                        .filter(|s| seen.insert(s.instrument.clone()))
-                        .map(|s| s.instrument.clone())
-                        .collect();
-                    match fetch_dhan_snapshot(
-                        &http,
-                        Duration::from_millis(timeout_ms.load(Ordering::Relaxed)),
-                        &client_id,
-                        &rest_url,
-                        token_provider.as_ref(),
-                        &mapper,
-                        &instruments,
-                    )
-                    .await
-                    {
-                        Ok(snapshot_ticks) => {
-                            for tick in snapshot_ticks {
-                                let _ = ticks.send(tick);
-                            }
-                        }
-                        Err(e) => {
-                            warn!("Dhan reconnect snapshot gap-fill failed: {e}");
-                        }
-                    }
-                }
-
-                reconnection.set_status(ConnectionStatus::Connected).await;
-                Ok(())
-            })
-        }));
-
-        Self {
+        let feed = Self {
             client_id,
             ws_base_url,
             rest_quote_url,
@@ -281,12 +217,121 @@ impl DhanFeed {
             snapshot_timeout_ms,
             token_provider,
             static_token,
+            clock,
+            rate_limiter,
             ws_client,
             mapper,
             reconnection,
-            ticks,
+            subscribers,
+            decode_cancel: Arc::new(tokio::sync::Mutex::new(FeedCancellation::new())),
             decode_task: Arc::new(std::sync::Mutex::new(None)),
-        }
+        };
+        feed.refresh_on_connected_hook();
+        feed
+    }
+
+    fn refresh_on_connected_hook(&self) {
+        let weak_ws = Arc::downgrade(&self.ws_client);
+        let hook_reconnection = self.reconnection.clone();
+        let hook_mapper = self.mapper.clone();
+        let hook_subscribers = self.subscribers.clone();
+        let hook_client_id = self.client_id.clone();
+        let hook_rest_url = self.rest_quote_url.clone();
+        let hook_token_provider = self.token_provider.clone();
+        let hook_http = self.http.clone();
+        let hook_timeout = self.snapshot_timeout_ms.clone();
+        let hook_clock = self.clock.clone();
+        let hook_limiter = self.rate_limiter.clone();
+
+        self.ws_client
+            .set_on_connected(Arc::new(move |is_reconnect| {
+                let weak_ws = weak_ws.clone();
+                let reconnection = hook_reconnection.clone();
+                let mapper = hook_mapper.clone();
+                let subscribers = hook_subscribers.clone();
+                let client_id = hook_client_id.clone();
+                let rest_url = hook_rest_url.clone();
+                let token_provider = hook_token_provider.clone();
+                let http = hook_http.clone();
+                let timeout_ms = hook_timeout.clone();
+                let clock = hook_clock.clone();
+                let rate_limiter = hook_limiter.clone();
+
+                Box::pin(async move {
+                    let Some(ws) = weak_ws.upgrade() else {
+                        return Ok(());
+                    };
+                    let subs = reconnection.get_resubscribe_list().await;
+                    if subs.is_empty() {
+                        reconnection.set_status(ConnectionStatus::Connected).await;
+                        return Ok(());
+                    }
+                    if is_reconnect {
+                        reconnection.set_status(ConnectionStatus::Reconciling).await;
+                    }
+                    send_dhan_subscriptions(&ws, &mapper, &subs)
+                        .await
+                        .map_err(|e| WsError::Transport(e.to_string()))?;
+
+                    if is_reconnect {
+                        let mut seen = HashSet::new();
+                        let instruments: Vec<InstrumentId> = subs
+                            .iter()
+                            .filter(|s| seen.insert(s.instrument.clone()))
+                            .map(|s| s.instrument.clone())
+                            .collect();
+                        let timeout = Duration::from_millis(timeout_ms.load(Ordering::Relaxed));
+                        let result = match fetch_dhan_snapshot(
+                            &http,
+                            timeout,
+                            &client_id,
+                            &rest_url,
+                            token_provider.as_ref(),
+                            &mapper,
+                            &instruments,
+                            clock.as_ref(),
+                            &rate_limiter,
+                        )
+                        .await
+                        {
+                            Err(MdError::RateLimited { retry_after }) => {
+                                let wait = retry_after.unwrap_or_else(|| rate_limiter.interval());
+                                tokio::time::sleep(wait).await;
+                                fetch_dhan_snapshot(
+                                    &http,
+                                    timeout,
+                                    &client_id,
+                                    &rest_url,
+                                    token_provider.as_ref(),
+                                    &mapper,
+                                    &instruments,
+                                    clock.as_ref(),
+                                    &rate_limiter,
+                                )
+                                .await
+                            }
+                            other => other,
+                        };
+
+                        match result {
+                            Ok(snapshot_ticks) => {
+                                if !snapshot_ticks.is_empty() {
+                                    ws.record_tick(clock.now());
+                                }
+                                for tick in snapshot_ticks {
+                                    subscribers.publish(tick).await;
+                                }
+                            }
+                            Err(e) => {
+                                warn!("Dhan reconnect snapshot gap-fill failed: {e}");
+                            }
+                        }
+                    }
+
+                    reconnection.set_status(ConnectionStatus::Connected).await;
+                    Ok(())
+                })
+            }));
     }
 
     /// Override the per-request timeout for REST snapshot calls (default
@@ -297,6 +342,44 @@ impl DhanFeed {
         self
     }
 
+    /// Override the REST snapshot endpoint URL.
+    pub fn with_rest_url(mut self, rest_url: impl Into<String>) -> Self {
+        self.rest_quote_url = rest_url.into();
+        self.refresh_on_connected_hook();
+        self
+    }
+
+    /// Inject a custom [`FeedClock`] for deterministic receive timestamps and tick-age metrics.
+    pub fn with_clock(mut self, clock: Arc<dyn FeedClock>) -> Self {
+        self.ws_client.set_clock(clock.clone());
+        self.clock = clock;
+        self.refresh_on_connected_hook();
+        self
+    }
+
+    /// Inject a custom [`QuoteRateLimiter`] for REST snapshot requests.
+    pub fn with_rate_limiter(mut self, rate_limiter: Arc<QuoteRateLimiter>) -> Self {
+        self.rate_limiter = rate_limiter;
+        self.refresh_on_connected_hook();
+        self
+    }
+
+    /// Configure per-subscriber queue capacity, max tracked instruments, and overflow policy.
+    pub fn with_backpressure(
+        mut self,
+        channel_capacity: usize,
+        max_instruments: usize,
+        policy: BackpressurePolicy,
+    ) -> Self {
+        self.subscribers = Arc::new(FanoutSubscribers::new(
+            channel_capacity,
+            max_instruments,
+            policy,
+        ));
+        self.refresh_on_connected_hook();
+        self
+    }
+
     /// Rotate the static access token used on the next reconnect handshake and snapshot call.
     pub async fn update_access_token(&self, new_token: impl Into<String>) {
         if let Some(static_provider) = &self.static_token {
@@ -304,19 +387,23 @@ impl DhanFeed {
         }
     }
 
-    /// Connects to the Dhan tickfeed, awaits the initial handshake, and spawns the
-    /// bounded decode-and-broadcast task.
-    ///
-    /// Call this before [`MarketDataFeed::subscribe`]; the feed errors on subscribe while
-    /// disconnected. The underlying [`WsClient`] owns reconnection (exponential backoff
-    /// with jitter, dead-connection detection, dynamic token refresh) and triggers automatic
-    /// subscription replay plus snapshot gap-fill via [`ReconnectionManager`].
+    /// Connects to the Dhan tickfeed, awaits the initial handshake, and spawns the bounded
+    /// decode-and-fanout task.
     pub async fn connect(&self) -> Result<(), MdError> {
+        {
+            self.decode_cancel.lock().await.cancel();
+        }
         if let Ok(mut guard) = self.decode_task.lock()
             && let Some(handle) = guard.take()
         {
             handle.abort();
         }
+
+        let cancel = {
+            let fresh = FeedCancellation::new();
+            *self.decode_cancel.lock().await = fresh.clone();
+            fresh
+        };
 
         let (msg_tx, mut msg_rx) = mpsc::channel(DECODE_QUEUE_CAPACITY);
         self.ws_client
@@ -328,11 +415,21 @@ impl DhanFeed {
             .await
             .map_err(|e| MdError::Transport(format!("Dhan feed connect failed: {e}")))?;
 
-        let ticks = self.ticks.clone();
+        let subscribers = self.subscribers.clone();
         let mapper = self.mapper.clone();
         let reconnection = self.reconnection.clone();
+        let ws_client = self.ws_client.clone();
+        let clock = self.clock.clone();
+
         let handle = tokio::spawn(async move {
-            while let Some(message) = msg_rx.recv().await {
+            loop {
+                let maybe_msg = tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    m = msg_rx.recv() => m,
+                };
+                let Some(message) = maybe_msg else {
+                    break;
+                };
                 if message.is_binary {
                     match protocol::decode_packet(&message.payload) {
                         Ok(packet) => {
@@ -345,13 +442,22 @@ impl DhanFeed {
                                     .await;
                                 continue;
                             }
-                            if let Some(tick) =
-                                packet_to_tick(&packet, &mapper, message.received_at).await
-                            {
-                                let _ = ticks.send(tick);
+                            match try_packet_to_tick(&packet, &mapper, message.received_at).await {
+                                Ok(Some(tick)) => {
+                                    ws_client.record_tick(clock.now());
+                                    subscribers.publish(tick).await;
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    subscribers.record_drop(1);
+                                    warn!("dropping invalid Dhan tick payload: {e}");
+                                }
                             }
                         }
-                        Err(e) => debug!("dropping undecodable Dhan packet: {e}"),
+                        Err(e) => {
+                            subscribers.record_drop(1);
+                            debug!("dropping undecodable Dhan packet: {e}");
+                        }
                     }
                 }
             }
@@ -368,10 +474,16 @@ impl DhanFeed {
 
     /// Disconnect from the Dhan tickfeed and stop background reconnect/decode tasks.
     pub async fn disconnect(&self) {
-        if let Ok(mut guard) = self.decode_task.lock()
-            && let Some(handle) = guard.take()
         {
-            handle.abort();
+            self.decode_cancel.lock().await.cancel();
+        }
+        let handle = self
+            .decode_task
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(handle) = handle {
+            let _ = tokio::time::timeout(Duration::from_millis(200), handle).await;
         }
         self.ws_client.disconnect().await;
         self.reconnection
@@ -436,6 +548,7 @@ async fn send_dhan_subscriptions(
     mapper: &RwLock<SymbolMapper>,
     subs: &[Subscription],
 ) -> Result<(), MdError> {
+    let _ = partition_subscriptions(subs, &FeedShardConfig::for_dhan())?;
     let mut by_mode: Vec<(Mode, Vec<DhanInstrument>)> = Vec::new();
     for sub in subs {
         let segment = DhanFeed::exchange_segment(sub.instrument.exchange())?;
@@ -477,6 +590,7 @@ async fn send_dhan_subscriptions(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_dhan_snapshot(
     http: &reqwest::Client,
     timeout: Duration,
@@ -485,140 +599,181 @@ async fn fetch_dhan_snapshot(
     token_provider: &dyn TokenProvider,
     mapper: &RwLock<SymbolMapper>,
     instruments: &[InstrumentId],
+    clock: &dyn FeedClock,
+    rate_limiter: &QuoteRateLimiter,
 ) -> Result<Vec<Tick>, MdError> {
-    let mut body: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for instrument in instruments {
-        let segment = DhanFeed::exchange_segment(instrument.exchange())?;
-        let security_id = DhanFeed::security_id(mapper, instrument).await?;
-        body.entry(segment.name().to_string())
-            .or_default()
-            .push(security_id);
-    }
-    if body.is_empty() {
+    if instruments.is_empty() {
         return Ok(Vec::new());
     }
-    let access_token = token_provider.access_token().await?;
-    let response = http
-        .post(rest_quote_url)
-        .header("Accept", "application/json")
-        .header("Content-Type", "application/json")
-        .header("access-token", access_token.expose_secret())
-        .timeout(timeout)
-        .header("client-id", client_id)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| snapshot_transport_error(e, "Dhan market-quote snapshot"))?;
-    let status = response.status();
-    if !status.is_success() {
-        let retry_after = response
+    let mut all_ticks = Vec::new();
+    for chunk in instruments.chunks(REST_SNAPSHOT_CHUNK) {
+        let mut body: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for instrument in chunk {
+            let segment = DhanFeed::exchange_segment(instrument.exchange())?;
+            let security_id = DhanFeed::security_id(mapper, instrument).await?;
+            body.entry(segment.name().to_string())
+                .or_default()
+                .push(security_id);
+        }
+        if body.is_empty() {
+            continue;
+        }
+        rate_limiter.acquire().await;
+        let access_token = token_provider.access_token().await?;
+        let response = http
+            .post(rest_quote_url)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+            .header("access-token", access_token.expose_secret())
+            .timeout(timeout)
+            .header("client-id", client_id)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| snapshot_transport_error(e, "Dhan market-quote snapshot"))?;
+        let status = response.status();
+        if !status.is_success() {
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok());
+            return Err(snapshot_status_error(
+                status,
+                retry_after,
+                "Dhan market-quote snapshot",
+            ));
+        }
+        let http_date = response
             .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok());
-        return Err(snapshot_status_error(
-            status,
-            retry_after,
-            "Dhan market-quote snapshot",
-        ));
-    }
-    let payload: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| snapshot_transport_error(e, "Dhan market-quote snapshot decode"))?;
-    let now = Utc::now();
-    let mut ticks = Vec::new();
-    let mapper_guard = mapper.read().await;
-    let Some(data) = payload.get("data").and_then(|d| d.as_object()) else {
-        return Err(MdError::Transport(
-            "Dhan market-quote response has no data object".into(),
-        ));
-    };
-    for (segment_name, instruments_map) in data {
-        let Some(segment_code) =
-            ExchangeSegment::from_name(segment_name).map(ExchangeSegment::code)
-        else {
-            continue;
+            .get(reqwest::header::DATE)
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|e| snapshot_transport_error(e, "Dhan market-quote snapshot decode"))?;
+        let payload = RawJsonValue::parse(&bytes)?;
+        let Some(data) = payload.get("data").and_then(RawJsonValue::as_object) else {
+            return Err(MdError::Decode(
+                "Dhan market-quote response has no data object".into(),
+            ));
         };
-        let Some(instruments_map) = instruments_map.as_object() else {
-            continue;
-        };
-        for (security_id, quote) in instruments_map {
-            let Some(last_price) = quote.get("last_price").and_then(|v| v.as_f64()) else {
+        let received_at = clock.now();
+        let mapper_guard = mapper.read().await;
+        for (segment_name, instruments_map) in data {
+            let Some(segment) = ExchangeSegment::from_name(segment_name) else {
                 continue;
             };
-            let key = format!("{segment_code}|{security_id}");
-            let Some(instrument) = mapper_guard.to_canonical(&key) else {
+            let segment_code = segment.code();
+            let Some(instruments_map) = instruments_map.as_object() else {
                 continue;
             };
-            ticks.push(Tick::Ltp {
-                instrument,
-                price: to_price(last_price),
-                volume: Quantity::ZERO,
-                exchange_ts: now,
-                receive_ts: now,
-            });
+            for (security_id, quote) in instruments_map {
+                let key = format!("{segment_code}|{security_id}");
+                let instrument = mapper_guard.to_canonical(&key).or_else(|| {
+                    chunk
+                        .iter()
+                        .find(|inst| {
+                            DhanFeed::exchange_segment(inst.exchange()).ok() == Some(segment)
+                                && inst.token() == Some(security_id.as_str())
+                        })
+                        .cloned()
+                });
+                let Some(instrument) = instrument else {
+                    continue;
+                };
+                let price = quote
+                    .get("last_price")
+                    .ok_or_else(|| {
+                        MdError::Decode(format!("Dhan snapshot quote for {key} missing last_price"))
+                    })?
+                    .as_price()?;
+                let exchange_ts = parse_broker_timestamp(quote, http_date.as_deref());
+                all_ticks.push(Tick::Ltp {
+                    instrument,
+                    price,
+                    volume: Quantity::ZERO,
+                    exchange_ts,
+                    receive_ts: received_at,
+                });
+            }
         }
     }
-    drop(mapper_guard);
-    Ok(ticks)
+    Ok(all_ticks)
+}
+
+/// Converts a decoded packet into a canonical tick with strict finite non-negative
+/// price validation (`MdError::Decode` on `NaN`, infinity, or negative prices).
+pub async fn try_packet_to_tick(
+    packet: &FeedPacket,
+    mapper: &RwLock<SymbolMapper>,
+    received_at: DateTime<Utc>,
+) -> Result<Option<Tick>, MdError> {
+    let header = match packet {
+        FeedPacket::Ticker(header, _)
+        | FeedPacket::Quote(header, _)
+        | FeedPacket::Full(header, _) => header,
+        _ => return Ok(None),
+    };
+    let Some(instrument) = resolve_instrument(mapper, header).await else {
+        return Ok(None);
+    };
+    let exchange = instrument.exchange();
+    match packet {
+        FeedPacket::Ticker(_, data) => Ok(Some(Tick::Ltp {
+            instrument,
+            price: decode_f64_wire_price(data.last_price, exchange)?,
+            volume: Quantity::ZERO,
+            exchange_ts: to_epoch(data.last_trade_time),
+            receive_ts: received_at,
+        })),
+        FeedPacket::Quote(_, data) => Ok(Some(Tick::Ltp {
+            instrument,
+            price: decode_f64_wire_price(data.last_price, exchange)?,
+            volume: to_quantity(data.volume),
+            exchange_ts: to_epoch(data.last_trade_time),
+            receive_ts: received_at,
+        })),
+        FeedPacket::Full(_, data) => {
+            let mut bids = Vec::with_capacity(data.depth.len());
+            let mut asks = Vec::with_capacity(data.depth.len());
+            for level in &data.depth {
+                bids.push(DepthLevel {
+                    price: decode_f64_wire_price(level.bid_price, exchange)?,
+                    quantity: to_quantity(level.bid_qty),
+                    orders_count: Some(level.bid_orders.unsigned_abs() as u32),
+                });
+                asks.push(DepthLevel {
+                    price: decode_f64_wire_price(level.ask_price, exchange)?,
+                    quantity: to_quantity(level.ask_qty),
+                    orders_count: Some(level.ask_orders.unsigned_abs() as u32),
+                });
+            }
+            Ok(Some(Tick::Depth {
+                instrument,
+                bids,
+                asks,
+                last_price: Some(decode_f64_wire_price(data.quote.last_price, exchange)?),
+                exchange_ts: to_epoch(data.quote.last_trade_time),
+                receive_ts: received_at,
+            }))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Converts a decoded packet into a canonical tick, resolving the wire instrument via the
-/// symbol mapper. Non-tick packets (OI, prev-close, market status, unknown) yield `None`.
+/// symbol mapper. Non-tick or undecodable packets yield `None`; prefer [`try_packet_to_tick`]
+/// when callers need [`MdError::Decode`] propagation.
 pub async fn packet_to_tick(
     packet: &FeedPacket,
     mapper: &RwLock<SymbolMapper>,
     received_at: DateTime<Utc>,
 ) -> Option<Tick> {
-    let header = match packet {
-        FeedPacket::Ticker(header, _)
-        | FeedPacket::Quote(header, _)
-        | FeedPacket::Full(header, _) => header,
-        _ => return None,
-    };
-    let instrument = resolve_instrument(mapper, header).await?;
-    let now = received_at;
-    match packet {
-        FeedPacket::Ticker(_, data) => Some(Tick::Ltp {
-            instrument,
-            price: to_price(data.last_price),
-            volume: Quantity::ZERO,
-            exchange_ts: to_epoch(data.last_trade_time),
-            receive_ts: now,
-        }),
-        FeedPacket::Quote(_, data) => Some(Tick::Ltp {
-            instrument,
-            price: to_price(data.last_price),
-            volume: to_quantity(data.volume),
-            exchange_ts: to_epoch(data.last_trade_time),
-            receive_ts: now,
-        }),
-        FeedPacket::Full(_, data) => Some(Tick::Depth {
-            instrument,
-            bids: data
-                .depth
-                .iter()
-                .map(|level| DepthLevel {
-                    price: to_price(level.bid_price),
-                    quantity: to_quantity(level.bid_qty),
-                    orders_count: Some(level.bid_orders.unsigned_abs() as u32),
-                })
-                .collect(),
-            asks: data
-                .depth
-                .iter()
-                .map(|level| DepthLevel {
-                    price: to_price(level.ask_price),
-                    quantity: to_quantity(level.ask_qty),
-                    orders_count: Some(level.ask_orders.unsigned_abs() as u32),
-                })
-                .collect(),
-            last_price: Some(to_price(data.quote.last_price)),
-            exchange_ts: to_epoch(data.quote.last_trade_time),
-            receive_ts: now,
-        }),
-        _ => None,
-    }
+    try_packet_to_tick(packet, mapper, received_at)
+        .await
+        .ok()
+        .flatten()
 }
 
 async fn resolve_instrument(
@@ -629,22 +784,12 @@ async fn resolve_instrument(
     mapper.read().await.to_canonical(&key)
 }
 
-/// Rounds an `f32`-sourced price into an exact `Decimal` `Price` at the adapter boundary.
-fn to_price(value: f64) -> Price {
-    Price::try_new(
-        Decimal::from_f64_retain(value)
-            .unwrap_or(Decimal::ZERO)
-            .max(Decimal::ZERO),
-    )
-    .unwrap_or(Price::ZERO)
-}
-
 /// Converts an integral quantity into an exact `Decimal` `Quantity`.
 fn to_quantity(value: i64) -> Quantity {
     Quantity::try_new(Decimal::from(value).max(Decimal::ZERO)).unwrap_or(Quantity::ZERO)
 }
 
-/// Converts a unix-epoch seconds value into a UTC instant (epoch when absent).
+/// Converts a unix-epoch seconds value into a UTC instant (`UNIX_EPOCH` when absent).
 fn to_epoch(secs: i64) -> DateTime<Utc> {
     DateTime::from_timestamp(secs, 0).unwrap_or(DateTime::UNIX_EPOCH)
 }
@@ -664,13 +809,14 @@ impl MarketDataFeed for DhanFeed {
                 "Dhan feed is not connected; call DhanFeed::connect() first".into(),
             ));
         }
+        // Register the subscriber stream before dispatching subscribe frames so
+        // fast initial ticks arriving from the broker are never dropped on arrival.
+        let stream = self.subscribers.subscribe().await;
         send_dhan_subscriptions(&self.ws_client, &self.mapper, &subs).await?;
         for sub in subs {
             self.reconnection.add_subscription(sub).await;
         }
-
-        let stream = BroadcastStream::new(self.ticks.subscribe()).filter_map(|result| result.ok());
-        Ok(Box::pin(stream))
+        Ok(stream)
     }
 
     async fn unsubscribe(&self, instruments: &[InstrumentId]) -> Result<(), MdError> {
@@ -711,6 +857,8 @@ impl MarketDataFeed for DhanFeed {
             self.token_provider.as_ref(),
             &self.mapper,
             instruments,
+            self.clock.as_ref(),
+            &self.rate_limiter,
         )
         .await
     }
@@ -722,7 +870,10 @@ impl MarketDataFeed for DhanFeed {
             connected: health.connected,
             last_heartbeat: health.last_heartbeat,
             rtt_ms: health.rtt_ms,
-            dropped_count: health.dropped_count,
+            last_tick_age: health.last_tick_age,
+            dropped_count: health
+                .dropped_count
+                .saturating_add(self.subscribers.dropped_count()),
             reconnect_count: health.reconnect_count,
         }
     }

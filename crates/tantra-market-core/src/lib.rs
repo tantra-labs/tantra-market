@@ -1,11 +1,10 @@
-//! tantra-market-core implementation.
-
-//! # tantra-market-core
-//!
 //! Canonical market data feed interfaces, broker symbol mapping, backpressure coalescing,
-//! and WebSocket reconnection state management for Indian equities.
+//! exact-Decimal wire decoders, rate limiting, and WebSocket reconnection state management
+//! for Indian equities.
 
 pub mod http;
+pub mod resilience;
+pub mod wire;
 pub mod ws_client;
 
 use async_trait::async_trait;
@@ -15,16 +14,25 @@ use rust_decimal::Decimal;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::{Mutex, RwLock, mpsc};
 
 pub use http::{DEFAULT_SNAPSHOT_TIMEOUT, snapshot_status_error, snapshot_transport_error};
+pub use resilience::{
+    DEFAULT_SUBSCRIBER_CHANNEL_CAPACITY, DEFAULT_SUBSCRIBER_MAX_INSTRUMENTS, FailoverFeed,
+    FanoutSubscribers, FeedEvent, FeedSequence, FeedShardConfig, QuoteRateLimiter, ReplayFeed,
+    SequenceCounter, partition_subscriptions,
+};
 use tantra_core::SecretString;
 pub use tantra_core::{Bar, DepthLevel, Exchange, InstrumentId, Price, PriceBand, Quantity, Tick};
+pub use tantra_market_compute::coalesce::{
+    BackpressurePolicy, CoalescingStats, CoalescingTickCore,
+};
 pub use ws_client::{
-    OnConnectedHook, StaticHandshake, WsClient, WsConfig, WsConnectTarget, WsConnectionState,
-    WsError, WsHandshake, WsHealthSnapshot, WsMessage, WsOutMessage, WsResult,
-    compute_backoff_duration, redact_url, sanitize_error_text,
+    FeedCancellation, FeedClock, FixedFeedClock, OnConnectedHook, StaticHandshake, SystemFeedClock,
+    WsClient, WsConfig, WsConnectTarget, WsConnectionState, WsError, WsHandshake, WsHealthSnapshot,
+    WsMessage, WsOutMessage, WsResult, compute_backoff_duration, redact_url, sanitize_error_text,
 };
 
 /// Dynamic access-token provider invoked on each (re)connection handshake and REST snapshot call.
@@ -107,6 +115,10 @@ pub enum MdError {
     #[error("market data transport error: {0}")]
     Transport(String),
 
+    /// Broker wire or REST payload contained invalid/non-finite/unparsable data.
+    #[error("market data decode error: {0}")]
+    Decode(String),
+
     /// Subscription rejected by broker.
     #[error("subscription error: {0}")]
     SubscriptionFailed(String),
@@ -123,11 +135,11 @@ pub enum MdError {
     #[error("market data rate limited")]
     RateLimited {
         /// Server-suggested wait before retrying, when provided.
-        retry_after: Option<std::time::Duration>,
+        retry_after: Option<Duration>,
     },
 }
 
-/// Feed health status with heartbeat and latency metrics.
+/// Feed health status with heartbeat, staleness, and latency metrics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeedHealth {
     /// Provider name.
@@ -138,7 +150,9 @@ pub struct FeedHealth {
     pub last_heartbeat: Option<DateTime<Utc>>,
     /// Round-trip latency in milliseconds (if measured).
     pub rtt_ms: Option<u64>,
-    /// Number of dropped packets/messages.
+    /// Elapsed wall-clock duration since the last incoming frame/tick was observed.
+    pub last_tick_age: Option<Duration>,
+    /// Number of dropped/out-of-order/undecodable packets/messages.
     pub dropped_count: u64,
     /// Number of reconnection attempts.
     pub reconnect_count: u64,
@@ -199,7 +213,6 @@ impl SymbolMapper {
             return Some(inst.clone());
         }
 
-        // Heuristic parsing
         Self::parse_heuristic(broker_key)
     }
 
@@ -209,20 +222,17 @@ impl SymbolMapper {
     }
 
     fn parse_heuristic(s: &str) -> Option<InstrumentId> {
-        // Pattern 1: INFY$NSE
         if let Some((sym, exch)) = s.split_once('$') {
             let exchange = exch.parse().ok()?;
             return InstrumentId::try_new(exchange, sym).ok();
         }
 
-        // Pattern 2: NSE:INFY-EQ or NSE:INFY
         if let Some((exch, sym_part)) = s.split_once(':') {
             let exchange = exch.parse().ok()?;
             let sym = sym_part.trim_end_matches("-EQ");
             return InstrumentId::try_new(exchange, sym).ok();
         }
 
-        // Pattern 3: NSE_EQ|INE009A01021
         if let Some((exch_part, token_or_sym)) = s.split_once('|') {
             let exch = exch_part.split('_').next()?;
             let exchange = exch.parse().ok()?;
@@ -235,96 +245,155 @@ impl SymbolMapper {
     }
 }
 
-/// Monotonic tick pipeline with backpressure buffer and per-instrument tick coalescing.
+/// Monotonic tick pipeline with bounded channel + per-instrument overflow coalescing.
 ///
-/// Under market bursts (e.g., market open or high volatility), consumers might lag.
-/// Instead of dropping critical price updates or overwhelming memory with unbounded queues,
-/// this buffer coalesces top-of-book quotes and LTP ticks per instrument, ensuring that
-/// slow consumers always receive the latest state while strictly guaranteeing monotonic timestamps.
-///
-/// Uses a hybrid structure:
-/// - Bounded `tokio::sync::mpsc` queue for ordinary flow.
-/// - Eviction overflow hash map (`HashMap<InstrumentId, Tick>`) that coalesces LTP and Quote
-///   updates per scrip when the queue is saturated, preserving chronological monotonicity while
-///   ensuring zero loss of the latest quote.
-#[derive(Clone)]
+/// Wraps [`CoalescingTickCore`] (per-instrument `exchange_ts` monotonicity, bounded
+/// LRU instrument tracking, FIFO drain order retaining unsent ticks on `Full`).
+#[derive(Debug, Clone)]
 pub struct CoalescingTickBuffer {
     tx: mpsc::Sender<Tick>,
-    /// Last tick per instrument for coalescing under backpressure.
-    last_tick_per_instrument: Arc<Mutex<HashMap<InstrumentId, Tick>>>,
-    /// Last timestamp per instrument for monotonicity enforcement.
-    last_timestamps: Arc<Mutex<HashMap<InstrumentId, DateTime<Utc>>>>,
+    capacity: usize,
+    core: Arc<Mutex<CoalescingTickCore>>,
 }
 
 impl CoalescingTickBuffer {
-    /// Create a bounded channel with the specified queue capacity.
+    /// Create a bounded channel with `capacity` and default LVC overflow policy
+    /// (`10_000` max instruments, [`BackpressurePolicy::CoalesceLatest`]).
     pub fn new(capacity: usize) -> (Self, mpsc::Receiver<Tick>) {
-        let (tx, rx) = mpsc::channel(capacity);
+        Self::with_policy(
+            capacity,
+            DEFAULT_SUBSCRIBER_MAX_INSTRUMENTS,
+            BackpressurePolicy::CoalesceLatest,
+        )
+    }
+
+    /// Create a bounded channel with explicit `capacity`, `max_instruments`, and [`BackpressurePolicy`].
+    pub fn with_policy(
+        capacity: usize,
+        max_instruments: usize,
+        policy: BackpressurePolicy,
+    ) -> (Self, mpsc::Receiver<Tick>) {
+        let cap = capacity.max(1);
+        let (tx, rx) = mpsc::channel(cap);
         (
             Self {
                 tx,
-                last_tick_per_instrument: Arc::new(Mutex::new(HashMap::new())),
-                last_timestamps: Arc::new(Mutex::new(HashMap::new())),
+                capacity: cap,
+                core: Arc::new(Mutex::new(CoalescingTickCore::new(
+                    max_instruments.max(1),
+                    policy,
+                ))),
             },
             rx,
         )
     }
 
-    /// Send a tick through the bounded pipeline, enforcing timestamp monotonicity.
-    ///
-    /// When the channel is full (backpressure), the tick is coalesced into the
-    /// per-instrument last-value cache instead of being dropped. The latest tick
-    /// per instrument is retained and will be drained when the consumer catches up.
-    pub async fn send(&self, tick: Tick) -> Result<(), MdError> {
-        let inst = tick.instrument().clone();
-        let ts = tick.receive_ts();
+    /// Bounded channel queue capacity.
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        self.capacity
+    }
 
-        // Monotonicity check: reject any stale/out-of-order ticks
-        {
-            let mut guard = self.last_timestamps.lock().await;
-            if let Some(prev) = guard.get(&inst)
-                && ts < *prev
-            {
-                // Out-of-order tick dropped
-                return Ok(());
-            }
-            guard.insert(inst.clone(), ts);
+    /// Send a tick through the bounded pipeline, enforcing exchange-time monotonicity
+    /// and coalescing on backpressure.
+    pub async fn send(&self, tick: Tick) -> Result<(), MdError> {
+        self.send_and_count_drops(tick).await.map(|_| ())
+    }
+
+    /// Like [`Self::send`], returning the number of drops (out-of-order or
+    /// backpressure) triggered by this call.
+    pub async fn send_and_count_drops(&self, tick: Tick) -> Result<u64, MdError> {
+        self.send_inner(tick, false).await
+    }
+
+    /// Like [`Self::send_and_count_drops`], additionally counting slow-consumer LVC
+    /// overwrites (`coalesced_overwrites`) so fan-out feeds surface lag drops in
+    /// [`FeedHealth::dropped_count`].
+    pub async fn send_and_count_superseded(&self, tick: Tick) -> Result<u64, MdError> {
+        self.send_inner(tick, true).await
+    }
+
+    async fn send_inner(&self, tick: Tick, include_coalesced: bool) -> Result<u64, MdError> {
+        let mut core = self.core.lock().await;
+        let before_stats = core.stats();
+        let before = if include_coalesced {
+            before_stats.total_dropped() + before_stats.coalesced_overwrites
+        } else {
+            before_stats.total_dropped()
+        };
+
+        if !core.check_and_record_ts(&tick) {
+            let after_stats = core.stats();
+            let after = if include_coalesced {
+                after_stats.total_dropped() + after_stats.coalesced_overwrites
+            } else {
+                after_stats.total_dropped()
+            };
+            return Ok(after.saturating_sub(before));
         }
 
-        // Try non-blocking send; if full, coalesce into the LVC cache
-        match self.tx.try_send(tick.clone()) {
-            Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                // Buffer under backpressure - coalesce into LVC cache
-                let mut cache = self.last_tick_per_instrument.lock().await;
-                cache.insert(inst, tick);
-                Ok(())
+        // Flush any already-buffered pending ticks first so newer ticks never overtake them.
+        let tx = &self.tx;
+        let mut closed = false;
+        let _ = core.drain_with(|pending_tick| match tx.try_send(pending_tick.clone()) {
+            Ok(()) => Ok(true),
+            Err(mpsc::error::TrySendError::Full(_)) => Ok(false),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                closed = true;
+                Err(())
             }
+        });
+        if closed {
+            core.record_backpressure_drop();
+            return Err(MdError::Transport("channel closed".into()));
+        }
+
+        if core.has_pending(tick.instrument()) {
+            core.enqueue_backpressure(tick);
+        } else {
+            match self.tx.try_send(tick) {
+                Ok(()) => core.record_direct_send(),
+                Err(mpsc::error::TrySendError::Full(rejected)) => {
+                    core.enqueue_backpressure(rejected);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    core.record_backpressure_drop();
+                    return Err(MdError::Transport("channel closed".into()));
+                }
+            }
+        }
+
+        let after_stats = core.stats();
+        let after = if include_coalesced {
+            after_stats.total_dropped() + after_stats.coalesced_overwrites
+        } else {
+            after_stats.total_dropped()
+        };
+        Ok(after.saturating_sub(before))
+    }
+
+    /// Drain pending coalesced ticks into the bounded channel, retaining any
+    /// unsent ticks if downstream backpressure persists.
+    pub async fn drain_coalesced(&self) -> Result<usize, MdError> {
+        let mut core = self.core.lock().await;
+        let tx = &self.tx;
+        core.drain_with(|tick| match tx.try_send(tick.clone()) {
+            Ok(()) => Ok(true),
+            Err(mpsc::error::TrySendError::Full(_)) => Ok(false),
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 Err(MdError::Transport("channel closed".into()))
             }
-        }
+        })
     }
 
-    /// Drain any coalesced ticks from the LVC cache into the channel.
-    /// Should be called when the consumer has caught up and the channel has space.
-    pub async fn drain_coalesced(&self) -> Result<usize, MdError> {
-        let mut drained = 0;
-        let mut cache = self.last_tick_per_instrument.lock().await;
-        for (inst, tick) in cache.iter() {
-            let inst_clone = inst.clone();
-            match self.tx.try_send(tick.clone()) {
-                Ok(()) => {
-                    drained += 1;
-                }
-                Err(_) => {
-                    // Channel still full, keep the tick in cache
-                    let _ = inst_clone;
-                }
-            }
-        }
-        cache.clear();
-        Ok(drained)
+    /// Snapshot of cumulative coalescing, drop, and drain statistics.
+    pub async fn stats(&self) -> CoalescingStats {
+        self.core.lock().await.stats()
+    }
+
+    /// Current number of pending instruments awaiting drain.
+    pub async fn pending_len(&self) -> usize {
+        self.core.lock().await.pending_len()
     }
 }
 
@@ -391,11 +460,6 @@ impl ReconnectionManager {
 }
 
 /// Scrip price band and microstructure enrichment for market data ticks.
-///
-/// Wraps incoming raw broker ticks and enriches them with:
-/// - Dynamic scrip price bands (queried from tantra-market-compute::finance::normalizer / daily Bhavcopy).
-/// - Prev close, 52-week high/low, and day open.
-/// - Monotonically calculated intraday VWAP.
 #[derive(Debug, Clone, Default)]
 pub struct MarketDataEnricher {
     /// Per-scrip price bands.
@@ -423,14 +487,9 @@ impl MarketDataEnricher {
     }
 
     /// Enrich a tick with price band and VWAP information.
-    ///
-    /// For `Tick::Quote` variants, attaches the scrip's price band if available.
-    /// For all tick types, updates the intraday VWAP state using the last price
-    /// and available volume.
     pub fn enrich(&mut self, tick: &mut Tick) {
         let inst = tick.instrument().clone();
 
-        // Attach price band if available
         if let Tick::Quote { band, .. } = tick
             && band.is_none()
             && let Some(b) = self.price_bands.get(&inst)
@@ -438,7 +497,6 @@ impl MarketDataEnricher {
             *band = Some(*b);
         }
 
-        // Update VWAP state from tick price and volume
         let (price, volume) = match tick {
             Tick::Ltp { price, volume, .. } => (*price, *volume),
             Tick::Quote {
