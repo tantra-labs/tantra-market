@@ -16,9 +16,11 @@
 //!   [`Lakehouse::with_legacy_fallback`]).
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use uuid::Uuid;
 
 use arrow::array::{
     Array, ArrayRef, Decimal128Array, Int64Array, StringArray, TimestampMicrosecondArray,
@@ -41,7 +43,7 @@ use thiserror::Error;
 
 use crate::manifest::{
     InstrumentAlias, ManifestEntry, ManifestError, ManifestResolver, arrow_utf8_array,
-    collect_parquet_files_recursive, commit_entries, write_cas_batch,
+    collect_parquet_files_recursive, commit_entries_cas, write_cas_batch,
 };
 
 /// Decimal precision of every price / quantity column.
@@ -922,35 +924,65 @@ fn symbol_files(dir: &Path, symbol: &str) -> Result<Vec<PathBuf>, LakehouseError
     Ok(files)
 }
 
-fn next_part_path(dir: &Path, symbol: &str) -> PathBuf {
-    let sym = safe_symbol(symbol);
-    let base = dir.join(format!("{sym}.parquet"));
-    if !base.exists() {
-        return base;
-    }
-    (1u32..)
-        .map(|n| dir.join(format!("{sym}.part-{n:04}.parquet")))
-        .find(|p| !p.exists())
-        .expect("u32 part counter exhausted")
-}
-
-fn write_file(
-    path: &Path,
+fn write_unique_part(
+    dir: &Path,
+    symbol: &str,
     batch: &RecordBatch,
     compression: LakehouseCompression,
-) -> Result<(), LakehouseError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("parquet.tmp");
+) -> Result<PathBuf, LakehouseError> {
+    fs::create_dir_all(dir)?;
+    let sym = safe_symbol(symbol);
+    let tmp = dir.join(format!(".{sym}.{}.parquet.tmp", Uuid::new_v4().simple()));
     let props = WriterProperties::builder()
         .set_compression(compression.codec())
         .build();
-    let mut writer = ArrowWriter::try_new(File::create(&tmp)?, batch.schema(), Some(props))?;
-    writer.write(batch)?;
-    writer.close()?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    {
+        let file = File::create(&tmp)?;
+        let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(props))?;
+        writer.write(batch)?;
+        writer.close()?;
+    }
+
+    for n in 0u32.. {
+        let candidate = if n == 0 {
+            dir.join(format!("{sym}.parquet"))
+        } else {
+            dir.join(format!("{sym}.part-{n:04}.parquet"))
+        };
+        match fs::hard_link(&tmp, &candidate) {
+            Ok(()) => {
+                let _ = fs::remove_file(&tmp);
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                match OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&candidate)
+                {
+                    Ok(mut handle) => {
+                        let bytes = fs::read(&tmp)?;
+                        handle.write_all(&bytes)?;
+                        handle.sync_all()?;
+                        let _ = fs::remove_file(&tmp);
+                        return Ok(candidate);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(LakehouseError::Io(err));
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(LakehouseError::Io(e));
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp);
+    unreachable!("u32 part counter exhausted")
 }
 
 /// Month `(year, month)` successor.
@@ -1073,9 +1105,7 @@ impl Lakehouse {
                 cols.push(t, uid)?;
             }
             let dir = self.tick_partition_dir(exchange, date);
-            fs::create_dir_all(&dir)?;
-            let path = next_part_path(&dir, &symbol);
-            write_file(&path, &cols.into_batch_v2()?, self.compression)?;
+            let path = write_unique_part(&dir, &symbol, &cols.into_batch_v2()?, self.compression)?;
             written.push(path);
         }
         Ok(written)
@@ -1105,9 +1135,7 @@ impl Lakehouse {
         let mut written = Vec::with_capacity(groups.len());
         for ((exchange, year, month, symbol), group) in groups {
             let dir = self.bar_partition_dir(tf, exchange, year, month);
-            fs::create_dir_all(&dir)?;
-            let path = next_part_path(&dir, &symbol);
-            write_file(&path, &bars_batch(&group)?, self.compression)?;
+            let path = write_unique_part(&dir, &symbol, &bars_batch(&group)?, self.compression)?;
             written.push(path);
         }
         Ok(written)
@@ -1128,12 +1156,42 @@ impl Lakehouse {
         as_of_ist: NaiveDate,
         remove_segments: bool,
     ) -> Result<CompactionReport, LakehouseError> {
+        const MAX_CAS_ATTEMPTS: usize = 8;
         let resolver = ManifestResolver::new(&self.root);
-        let (parent_commit, mut entries) = match resolver.load_entries(Some("refs/heads/main")) {
-            Ok((commit, existing)) => (Some(commit), existing),
-            Err(ManifestError::RefNotFound(_)) => (None, Vec::new()),
-            Err(e) => return Err(LakehouseError::Manifest(e)),
-        };
+        for attempt in 0..MAX_CAS_ATTEMPTS {
+            let (parent_commit, mut entries) = match resolver.load_entries(Some("refs/heads/main"))
+            {
+                Ok((commit, existing)) => (Some(commit), existing),
+                Err(ManifestError::RefNotFound(_)) => (None, Vec::new()),
+                Err(e) => return Err(LakehouseError::Manifest(e)),
+            };
+            match self.try_compact_v3_once(
+                &resolver,
+                parent_commit,
+                &mut entries,
+                as_of_ist,
+                remove_segments,
+            ) {
+                Ok(report) => return Ok(report),
+                Err(LakehouseError::Manifest(ManifestError::RefConflict { .. }))
+                    if attempt + 1 < MAX_CAS_ATTEMPTS =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!("MAX_CAS_ATTEMPTS loop always returns on final attempt")
+    }
+
+    fn try_compact_v3_once(
+        &self,
+        resolver: &ManifestResolver,
+        parent_commit: Option<crate::manifest::ManifestCommit>,
+        entries: &mut Vec<ManifestEntry>,
+        as_of_ist: NaiveDate,
+        remove_segments: bool,
+    ) -> Result<CompactionReport, LakehouseError> {
         let aliases = resolver.load_aliases(None).unwrap_or_default();
 
         let mut segments_merged = 0usize;
@@ -1170,7 +1228,7 @@ impl Lakehouse {
                 continue;
             }
             // Also include any previously committed CAS rows for this same partition if re-compacting
-            for existing_entry in &entries {
+            for existing_entry in &*entries {
                 if existing_entry.matches(
                     "market",
                     "ticks",
@@ -1262,7 +1320,7 @@ impl Lakehouse {
             if bars.is_empty() {
                 continue;
             }
-            for existing_entry in &entries {
+            for existing_entry in &*entries {
                 if existing_entry.matches(
                     "market",
                     "bars",
@@ -1343,11 +1401,11 @@ impl Lakehouse {
         let summary = format!(
             "compact: merged {segments_merged} segment(s) into {objects_written} CAS object(s)"
         );
-        let commit = commit_entries(
+        let commit = commit_entries_cas(
             &self.root,
             &summary,
             as_of_ist,
-            entries,
+            entries.clone(),
             parent_commit.as_ref(),
             Some("main"),
         )?;

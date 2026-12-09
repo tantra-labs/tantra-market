@@ -5,6 +5,10 @@
 //! `{root}/instruments/YYYY-MM-DD.parquet` — and answers the
 //! [`InstrumentMaster`] port as of a backtest date.
 //!
+//! Supports eager loading ([`CatalogInstrumentMaster::open`],
+//! [`CatalogInstrumentMaster::open_async`]) and lazy date-pruned, byte-LRU-cached reads over
+//! [`LakehouseFs`] ([`CatalogInstrumentMaster::open_lazy`], [`CatalogInstrumentMaster::open_fs`]).
+//!
 //! # Snapshot columns (`Zero-Floats`)
 //!
 //! `symbol`, `exchange`, `kind`, `currency`, `expiry`, `option_type`,
@@ -17,6 +21,8 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use arrow::array::{Array, ArrayRef, Date32Array, Decimal128Array, Float64Array, StringArray};
 use arrow::compute::cast;
@@ -35,6 +41,9 @@ use crate::manifest::{
     ManifestError, ManifestResolver, arrow_utf8_array, collect_parquet_files_recursive,
 };
 use crate::ports::{DatedInstrument, InstrumentMaster, PortError, PortResult};
+use crate::storage::{
+    ByteLruCache, LakehouseFs, LocalFs, StorageError, parquet_builder_from_bytes,
+};
 use crate::wire::Instrument;
 
 /// The directory under the legacy catalog root that holds dated snapshots.
@@ -68,10 +77,13 @@ pub enum CatalogError {
     /// The snapshot directory or one of its files could not be read.
     #[error("cannot read instrument catalog: {0}")]
     Io(#[from] std::io::Error),
+    /// Abstract storage backend failure.
+    #[error("storage error: {0}")]
+    Storage(#[from] StorageError),
     /// A `.parquet` file could not be decoded.
     #[error("parquet error: {0}")]
     Parquet(#[from] parquet::errors::ParquetError),
-    /// An Arrow array could not be converted.
+    /// An Arrow array or batch could not be converted.
     #[error("arrow error: {0}")]
     Arrow(#[from] arrow::error::ArrowError),
     /// A Lakehouse v3 manifest error occurred.
@@ -115,14 +127,30 @@ impl From<CatalogError> for PortError {
     }
 }
 
+#[derive(Debug, Clone)]
+struct LazyCatalogPartition {
+    date: NaiveDate,
+    rel_path: String,
+}
+
+#[derive(Debug)]
+struct LazyCatalogIndex {
+    fs: Arc<dyn LakehouseFs>,
+    partitions: Vec<LazyCatalogPartition>,
+    allow_legacy_float64: bool,
+    cache: Mutex<ByteLruCache<String, BTreeMap<NaiveDate, Vec<DatedInstrument>>>>,
+    decoded_count: AtomicU64,
+}
+
 /// An [`InstrumentMaster`] over dated Parquet snapshots (Lakehouse v3 or legacy directory).
 #[derive(Clone, Debug)]
 pub struct CatalogInstrumentMaster {
     snapshots: BTreeMap<NaiveDate, Vec<DatedInstrument>>,
+    lazy: Option<Arc<LazyCatalogIndex>>,
 }
 
 impl CatalogInstrumentMaster {
-    /// Loads instrument snapshots from `root`, resolving v3 `reference/instruments`
+    /// Loads instrument snapshots eagerly from `root`, resolving v3 `reference/instruments`
     /// manifests/views first and falling back to `{root}/instruments/YYYY-MM-DD.parquet`.
     ///
     /// Enforces the Zero-Floats invariant: numeric columns (`lot_size`, `tick_size`,
@@ -131,7 +159,7 @@ impl CatalogInstrumentMaster {
         Self::open_with_options(root, None, true, false)
     }
 
-    /// Opens at a specific v3 ref (`refs/tags/<tag>` or commit SHA), resolving
+    /// Opens eagerly at a specific v3 ref (`refs/tags/<tag>` or commit SHA), resolving
     /// `reference/instruments` from that manifest snapshot.
     pub fn open_at_ref(
         root: &Path,
@@ -146,7 +174,7 @@ impl CatalogInstrumentMaster {
         Self::open_with_options(root, None, true, true)
     }
 
-    /// Configurable loader over v3 manifests (`reference/instruments`) and legacy `instruments/`.
+    /// Configurable eager loader over v3 manifests (`reference/instruments`) and legacy `instruments/`.
     pub fn open_with_options(
         root: &Path,
         reference: Option<&str>,
@@ -208,7 +236,249 @@ impl CatalogInstrumentMaster {
         for (date, path) in dated_files {
             read_snapshot_into(&path, date, allow_legacy_float64, &mut snapshots)?;
         }
-        Ok(Self { snapshots })
+        Ok(Self {
+            snapshots,
+            lazy: None,
+        })
+    }
+
+    /// Opens an eager catalog off the async executor via `tokio::task::spawn_blocking`.
+    pub async fn open_async(
+        root: &Path,
+        reference: Option<&str>,
+        legacy_fallback: bool,
+        allow_legacy_float64: bool,
+    ) -> Result<Self, CatalogError> {
+        let root_buf = root.to_path_buf();
+        let ref_owned = reference.map(str::to_string);
+        tokio::task::spawn_blocking(move || {
+            Self::open_with_options(
+                &root_buf,
+                ref_owned.as_deref(),
+                legacy_fallback,
+                allow_legacy_float64,
+            )
+        })
+        .await
+        .map_err(|e| CatalogError::Io(std::io::Error::other(e)))?
+    }
+
+    /// Indexes dated instrument catalog partitions lazily without decoding `.parquet` files
+    /// at startup, bounding decoded partition cache RAM to `max_cache_bytes`.
+    pub fn open_lazy(
+        root: &Path,
+        reference: Option<&str>,
+        legacy_fallback: bool,
+        allow_legacy_float64: bool,
+        max_cache_bytes: usize,
+    ) -> Result<Self, CatalogError> {
+        let resolver = ManifestResolver::new(root).with_legacy_fallback(legacy_fallback);
+        let mut partitions = Vec::new();
+
+        if resolver.has_v3_layout() {
+            let (maybe_commit, pairs) = resolver.resolve_partition_entries(
+                "reference",
+                "instruments",
+                None,
+                None,
+                None,
+                None,
+                reference,
+            )?;
+            for (entry, path) in pairs {
+                let d = maybe_commit
+                    .as_ref()
+                    .map(|c| c.as_of_ist)
+                    .unwrap_or_else(|| entry.max_ts.date_naive());
+                if let Some(rel) = abs_to_rel(root, &path) {
+                    partitions.push(LazyCatalogPartition {
+                        date: d,
+                        rel_path: rel,
+                    });
+                }
+            }
+        }
+
+        if partitions.is_empty() {
+            let direct_v3 = root.join("reference").join("instruments");
+            if direct_v3.is_dir() {
+                let mut paths = Vec::new();
+                collect_parquet_files_recursive(&direct_v3, &mut paths)?;
+                paths.sort();
+                for path in paths {
+                    let d = snapshot_date_or_default(&path);
+                    if let Some(rel) = abs_to_rel(root, &path) {
+                        partitions.push(LazyCatalogPartition {
+                            date: d,
+                            rel_path: rel,
+                        });
+                    }
+                }
+            }
+        }
+
+        if partitions.is_empty() && legacy_fallback {
+            let dir = root.join(SNAPSHOT_DIR);
+            let mut paths = Vec::new();
+            for entry in std::fs::read_dir(&dir)? {
+                let path = entry?.path();
+                if path.extension().is_some_and(|ext| ext == "parquet") {
+                    paths.push(path);
+                }
+            }
+            paths.sort();
+            for path in paths {
+                let d = snapshot_date(&path)?;
+                if let Some(rel) = abs_to_rel(root, &path) {
+                    partitions.push(LazyCatalogPartition {
+                        date: d,
+                        rel_path: rel,
+                    });
+                }
+            }
+        }
+
+        partitions.sort_by(|a, b| {
+            a.date
+                .cmp(&b.date)
+                .then_with(|| a.rel_path.cmp(&b.rel_path))
+        });
+        Ok(Self {
+            snapshots: BTreeMap::new(),
+            lazy: Some(Arc::new(LazyCatalogIndex {
+                fs: Arc::new(LocalFs::new(root)),
+                partitions,
+                allow_legacy_float64,
+                cache: Mutex::new(ByteLruCache::new(max_cache_bytes)),
+                decoded_count: AtomicU64::new(0),
+            })),
+        })
+    }
+
+    /// Indexes dated instrument snapshots over any [`LakehouseFs`] implementation lazily.
+    pub async fn open_fs(
+        fs: Arc<dyn LakehouseFs>,
+        reference: Option<&str>,
+        legacy_fallback: bool,
+        allow_legacy_float64: bool,
+        max_cache_bytes: usize,
+    ) -> Result<Self, CatalogError> {
+        let mut partitions = Vec::new();
+        let (maybe_commit, pairs) = ManifestResolver::resolve_partition_entries_fs(
+            fs.as_ref(),
+            "reference",
+            "instruments",
+            None,
+            None,
+            None,
+            None,
+            reference,
+        )
+        .await?;
+        for (entry, rel) in pairs {
+            let d = maybe_commit
+                .as_ref()
+                .map(|c| c.as_of_ist)
+                .unwrap_or_else(|| entry.max_ts.date_naive());
+            partitions.push(LazyCatalogPartition {
+                date: d,
+                rel_path: rel,
+            });
+        }
+        if partitions.is_empty() {
+            for rel in fs
+                .list("reference/instruments")
+                .await?
+                .into_iter()
+                .filter(|k| k.ends_with(".parquet"))
+            {
+                let d = snapshot_date_or_default(Path::new(&rel));
+                partitions.push(LazyCatalogPartition {
+                    date: d,
+                    rel_path: rel,
+                });
+            }
+        }
+        if partitions.is_empty() && legacy_fallback {
+            let keys = fs.list(SNAPSHOT_DIR).await?;
+            if keys.is_empty() {
+                return Err(CatalogError::Storage(StorageError::NotFound(
+                    SNAPSHOT_DIR.to_string(),
+                )));
+            }
+            for rel in keys.into_iter().filter(|k| k.ends_with(".parquet")) {
+                let d = snapshot_date(Path::new(&rel))?;
+                partitions.push(LazyCatalogPartition {
+                    date: d,
+                    rel_path: rel,
+                });
+            }
+        }
+        partitions.sort_by(|a, b| {
+            a.date
+                .cmp(&b.date)
+                .then_with(|| a.rel_path.cmp(&b.rel_path))
+        });
+        Ok(Self {
+            snapshots: BTreeMap::new(),
+            lazy: Some(Arc::new(LazyCatalogIndex {
+                fs,
+                partitions,
+                allow_legacy_float64,
+                cache: Mutex::new(ByteLruCache::new(max_cache_bytes)),
+                decoded_count: AtomicU64::new(0),
+            })),
+        })
+    }
+
+    /// Number of partitions currently indexed in lazy mode (`0` when eager).
+    pub fn indexed_partitions(&self) -> usize {
+        self.lazy.as_ref().map_or(0, |l| l.partitions.len())
+    }
+
+    /// Number of Parquet partition decodes performed since opening (counts cache misses).
+    pub fn partitions_decoded(&self) -> u64 {
+        self.lazy
+            .as_ref()
+            .map_or(0, |l| l.decoded_count.load(Ordering::Relaxed))
+    }
+
+    /// Cache telemetry `(current_bytes, max_bytes, evictions)` when opened in lazy mode.
+    pub fn cache_stats(&self) -> Option<(usize, usize, u64)> {
+        self.lazy.as_ref().map(|l| {
+            let guard = l.cache.lock().unwrap_or_else(|e| e.into_inner());
+            (guard.current_bytes(), guard.max_bytes(), guard.evictions())
+        })
+    }
+
+    async fn load_or_get_partition(
+        lazy: &LazyCatalogIndex,
+        part: &LazyCatalogPartition,
+    ) -> PortResult<Arc<BTreeMap<NaiveDate, Vec<DatedInstrument>>>> {
+        {
+            let mut cache = lazy.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = cache.get(&part.rel_path) {
+                return Ok(hit);
+            }
+        }
+        let raw = lazy
+            .fs
+            .get_bytes(&part.rel_path)
+            .await
+            .map_err(CatalogError::from)?;
+        let byte_len = raw.len();
+        let default_date = part.date;
+        let allow_legacy = lazy.allow_legacy_float64;
+        let decoded = tokio::task::spawn_blocking(move || {
+            decode_snapshot_bytes(raw, default_date, allow_legacy)
+        })
+        .await
+        .map_err(|e| PortError::Internal(format!("catalog decode task failed: {e}")))??;
+        lazy.decoded_count.fetch_add(1, Ordering::Relaxed);
+        let arc = Arc::new(decoded);
+        let mut cache = lazy.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.insert(part.rel_path.clone(), Arc::clone(&arc), byte_len);
+        Ok(arc)
     }
 
     /// The latest snapshot of `id` at or before `as_of`.
@@ -269,13 +539,48 @@ impl CatalogInstrumentMaster {
     }
 }
 
+fn abs_to_rel(root: &Path, abs: &Path) -> Option<String> {
+    let rel = abs.strip_prefix(root).ok()?;
+    let parts: Vec<String> = rel
+        .components()
+        .filter_map(|c| c.as_os_str().to_str().map(str::to_string))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
 #[async_trait]
 impl InstrumentMaster for CatalogInstrumentMaster {
     async fn get_instrument(&self, id: &InstrumentId) -> PortResult<Option<Instrument>> {
+        if let Some(lazy) = &self.lazy {
+            for part in lazy.partitions.iter().rev() {
+                let map = Self::load_or_get_partition(lazy, part).await?;
+                if let Some(found) = map
+                    .values()
+                    .rev()
+                    .flat_map(|records| records.iter())
+                    .find(|dated| dated.instrument.id() == id)
+                {
+                    return Ok(Some(found.instrument.clone()));
+                }
+            }
+            return Ok(None);
+        }
         Ok(self.latest(id).map(|dated| dated.instrument.clone()))
     }
 
     async fn list_instruments(&self) -> PortResult<Vec<Instrument>> {
+        if let Some(lazy) = &self.lazy {
+            let mut merged: BTreeMap<InstrumentId, DatedInstrument> = BTreeMap::new();
+            for part in &lazy.partitions {
+                let map = Self::load_or_get_partition(lazy, part).await?;
+                for records in map.values() {
+                    for dated in records {
+                        merged.insert(dated.instrument.id().clone(), dated.clone());
+                    }
+                }
+            }
+            return Ok(merged.into_values().map(|d| d.instrument).collect());
+        }
         Ok(self
             .merged()
             .into_values()
@@ -289,18 +594,29 @@ impl InstrumentMaster for CatalogInstrumentMaster {
         as_of: Option<NaiveDate>,
     ) -> PortResult<Vec<Instrument>> {
         let records = match as_of {
-            Some(date) => self.in_force(date),
-            None => self
-                .merged()
-                .into_values()
-                .cloned()
-                .collect::<Vec<DatedInstrument>>(),
+            Some(date) => self.snapshot(date).await?,
+            None => {
+                if let Some(lazy) = &self.lazy {
+                    let mut merged: BTreeMap<InstrumentId, DatedInstrument> = BTreeMap::new();
+                    for part in &lazy.partitions {
+                        let map = Self::load_or_get_partition(lazy, part).await?;
+                        for recs in map.values() {
+                            for dated in recs {
+                                merged.insert(dated.instrument.id().clone(), dated.clone());
+                            }
+                        }
+                    }
+                    merged.into_values().collect()
+                } else {
+                    self.merged().into_values().cloned().collect()
+                }
+            }
         };
         let mut chain: Vec<Instrument> = records
             .into_iter()
             .map(|dated| dated.instrument)
             .filter(|inst| {
-                inst.kind() == tantra_core::InstrumentKind::Option
+                inst.kind() == InstrumentKind::Option
                     && inst
                         .underlying()
                         .is_some_and(|u| u.eq_ignore_ascii_case(underlying.symbol()))
@@ -310,8 +626,8 @@ impl InstrumentMaster for CatalogInstrumentMaster {
             let expiry = |i: &Instrument| i.expiry().unwrap_or(NaiveDate::MAX);
             let strike = |i: &Instrument| i.strike().unwrap_or(f64::INFINITY);
             let ot = |i: &Instrument| match i.option_type() {
-                Some(tantra_core::OptionType::Call) => 0u8,
-                Some(tantra_core::OptionType::Put) => 1u8,
+                Some(OptionType::Call) => 0u8,
+                Some(OptionType::Put) => 1u8,
                 None => 2u8,
             };
             expiry(a)
@@ -327,6 +643,24 @@ impl InstrumentMaster for CatalogInstrumentMaster {
     }
 
     async fn snapshot(&self, as_of: NaiveDate) -> PortResult<Vec<DatedInstrument>> {
+        if let Some(lazy) = &self.lazy {
+            let mut merged: BTreeMap<InstrumentId, DatedInstrument> = BTreeMap::new();
+            for part in &lazy.partitions {
+                if part.date > as_of {
+                    continue;
+                }
+                let map = Self::load_or_get_partition(lazy, part).await?;
+                for (_, records) in map.range(..=as_of) {
+                    for dated in records {
+                        merged.insert(dated.instrument.id().clone(), dated.clone());
+                    }
+                }
+            }
+            return Ok(merged
+                .into_values()
+                .filter(|dated| !expired(dated, as_of))
+                .collect());
+        }
         Ok(self.in_force(as_of))
     }
 
@@ -335,6 +669,36 @@ impl InstrumentMaster for CatalogInstrumentMaster {
         id: &InstrumentId,
         as_of: NaiveDate,
     ) -> PortResult<Option<Instrument>> {
+        if let Some(lazy) = &self.lazy {
+            let mut best: Option<(NaiveDate, DatedInstrument)> = None;
+            for part in lazy.partitions.iter().rev() {
+                if part.date > as_of {
+                    continue;
+                }
+                if let Some((best_d, _)) = &best
+                    && part.date < *best_d
+                {
+                    break;
+                }
+                let map = Self::load_or_get_partition(lazy, part).await?;
+                if let Some((found_d, dated)) = map
+                    .range(..=as_of)
+                    .rev()
+                    .flat_map(|(d, records)| records.iter().map(move |r| (*d, r)))
+                    .find(|(_, dated)| dated.instrument.id() == id)
+                    && best.as_ref().is_none_or(|(bd, _)| found_d >= *bd)
+                {
+                    best = Some((found_d, dated.clone()));
+                }
+            }
+            return Ok(best.and_then(|(_, dated)| {
+                if expired(&dated, as_of) {
+                    None
+                } else {
+                    Some(dated.instrument)
+                }
+            }));
+        }
         Ok(self.latest_as_of(id, as_of).and_then(|dated| {
             if expired(dated, as_of) {
                 None
@@ -385,6 +749,20 @@ fn read_snapshot_into(
         append_batch(&batch?, default_date, allow_legacy_float64, snapshots)?;
     }
     Ok(())
+}
+
+fn decode_snapshot_bytes(
+    raw: Vec<u8>,
+    default_date: NaiveDate,
+    allow_legacy_float64: bool,
+) -> Result<BTreeMap<NaiveDate, Vec<DatedInstrument>>, CatalogError> {
+    let builder = parquet_builder_from_bytes(raw)?;
+    let reader = builder.build()?;
+    let mut snapshots = BTreeMap::new();
+    for batch in reader {
+        append_batch(&batch?, default_date, allow_legacy_float64, &mut snapshots)?;
+    }
+    Ok(snapshots)
 }
 
 fn append_batch(
@@ -502,9 +880,6 @@ fn append_batch(
 }
 
 /// Reads a numeric column exactly as `Decimal` (no `f64` round-trip).
-///
-/// `Float64` is accepted only for the legacy migration loader and is converted with
-/// `Decimal::try_from` (shortest round-trip representation).
 fn read_decimal_column(
     array: &dyn Array,
     name: &'static str,

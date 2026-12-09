@@ -9,9 +9,12 @@
 //! scanning `{root}/views/...` for that branch only — pinned tags and historical commits
 //! always require an immutable tree snapshot.
 
-use std::fs::{self, File};
-use std::io::Read;
+use std::cmp::Ordering;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use arrow::array::{Array, Date32Array, StringArray};
 use arrow::compute::cast;
@@ -28,8 +31,13 @@ use tantra_core::Exchange;
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::storage::{LakehouseFs, StorageError};
+
 /// Expected `schema_version` of v3 manifest commits and trees.
 pub const LAKEHOUSE_SCHEMA_VERSION: u32 = 3;
+
+/// Default timeout while waiting to acquire `{root}/.refs.lock`.
+const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Days from 0001-01-01 to 1970-01-01 for Arrow `Date32` conversion.
 const UNIX_EPOCH_DAYS_FROM_CE: i64 = 719_163;
@@ -103,6 +111,9 @@ pub enum ManifestError {
     /// Filesystem I/O failure.
     #[error("manifest I/O error: {0}")]
     Io(#[from] std::io::Error),
+    /// Abstract storage backend error.
+    #[error("manifest storage error: {0}")]
+    Storage(#[from] StorageError),
     /// Commit or tree JSON decode/encode failure.
     #[error("manifest JSON error: {0}")]
     Json(#[from] serde_json::Error),
@@ -154,6 +165,188 @@ pub enum ManifestError {
     /// Invalid field encoding inside a manifest JSON or alias table.
     #[error("invalid manifest value: {0}")]
     BadValue(String),
+    /// Compare-and-swap failed because another writer updated `reference`.
+    #[error("ref conflict on {reference}: expected {expected:?}, found {actual:?}")]
+    RefConflict {
+        /// Canonical reference path (e.g. `"refs/heads/main"`).
+        reference: String,
+        /// Prior commit SHA expected by this writer, or `None` for initial creation.
+        expected: Option<String>,
+        /// Actual commit SHA observed under lock.
+        actual: Option<String>,
+    },
+    /// Timed out waiting to acquire `{root}/.refs.lock`.
+    #[error("timed out acquiring manifest lock at {0}")]
+    LockTimeout(PathBuf),
+}
+
+/// Canonical Python-compatible sort comparator (`manifest_store._entry_sort_key`).
+pub(crate) fn entry_sort_cmp(a: &ManifestEntry, b: &ManifestEntry) -> Ordering {
+    a.min_ts
+        .cmp(&b.min_ts)
+        .then_with(|| a.max_ts.cmp(&b.max_ts))
+        .then_with(|| a.domain.cmp(&b.domain))
+        .then_with(|| a.dataset.cmp(&b.dataset))
+        .then_with(|| {
+            a.exchange
+                .as_deref()
+                .unwrap_or("")
+                .cmp(b.exchange.as_deref().unwrap_or(""))
+        })
+        .then_with(|| {
+            a.asset_class
+                .as_deref()
+                .unwrap_or("")
+                .cmp(b.asset_class.as_deref().unwrap_or(""))
+        })
+        .then_with(|| {
+            a.timeframe
+                .as_deref()
+                .unwrap_or("")
+                .cmp(b.timeframe.as_deref().unwrap_or(""))
+        })
+        .then_with(|| a.time_bucket.cmp(&b.time_bucket))
+        .then_with(|| a.object_sha.cmp(&b.object_sha))
+}
+
+/// Atomic compare-and-swap store for Lakehouse v3 git-style refs (`refs/heads/*`, `refs/tags/*`).
+pub trait RefStore: Send + Sync {
+    /// Reads the current 64-char SHA-256 target for `reference`, or `None` if unset.
+    fn read_ref(&self, reference: &str) -> Result<Option<String>, ManifestError>;
+
+    /// Atomically updates `reference` from `expected` to `new_sha`.
+    ///
+    /// Returns [`ManifestError::RefConflict`] if the current stored value differs from `expected`.
+    fn compare_and_swap(
+        &self,
+        reference: &str,
+        expected: Option<&str>,
+        new_sha: &str,
+    ) -> Result<(), ManifestError>;
+}
+
+/// Filesystem-backed [`RefStore`] serializing updates via `O_CREAT | O_EXCL` on `{root}/.refs.lock`.
+#[derive(Debug, Clone)]
+pub struct LocalRefStore {
+    root: PathBuf,
+    lock_timeout: Duration,
+}
+
+struct RefsLockGuard {
+    lock_path: PathBuf,
+}
+
+impl Drop for RefsLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+impl LocalRefStore {
+    /// Creates a [`LocalRefStore`] rooted at `root` with a 5-second lock timeout.
+    pub fn new(root: impl AsRef<Path>) -> Self {
+        Self {
+            root: root.as_ref().to_path_buf(),
+            lock_timeout: DEFAULT_LOCK_TIMEOUT,
+        }
+    }
+
+    /// Configures a custom lock acquisition timeout.
+    #[must_use]
+    pub fn with_lock_timeout(mut self, timeout: Duration) -> Self {
+        self.lock_timeout = timeout;
+        self
+    }
+
+    fn normalize_branch_ref(reference: &str) -> Result<String, ManifestError> {
+        let trimmed = reference.trim();
+        let rel = if trimmed.starts_with("refs/") {
+            trimmed.to_string()
+        } else {
+            format!("refs/heads/{trimmed}")
+        };
+        validate_ref_name(&rel)?;
+        Ok(rel)
+    }
+
+    fn acquire_lock(&self) -> Result<RefsLockGuard, ManifestError> {
+        fs::create_dir_all(&self.root)?;
+        let lock_path = self.root.join(".refs.lock");
+        let deadline = Instant::now() + self.lock_timeout;
+        loop {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "{}", std::process::id());
+                    return Ok(RefsLockGuard { lock_path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if Instant::now() >= deadline {
+                        return Err(ManifestError::LockTimeout(lock_path));
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => return Err(ManifestError::Io(e)),
+            }
+        }
+    }
+
+    fn read_normalized(&self, ref_rel: &str) -> Result<Option<String>, ManifestError> {
+        let path = self.root.join(ref_rel);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let sha = fs::read_to_string(&path)?.trim().to_string();
+        if sha.is_empty() {
+            return Ok(None);
+        }
+        if !is_valid_sha(&sha) {
+            return Err(ManifestError::InvalidCommitSha(sha));
+        }
+        Ok(Some(sha))
+    }
+
+    fn write_under_lock(&self, ref_rel: &str, new_sha: &str) -> Result<(), ManifestError> {
+        if !is_valid_sha(new_sha) {
+            return Err(ManifestError::InvalidCommitSha(new_sha.to_string()));
+        }
+        let _guard = self.acquire_lock()?;
+        write_atomic(&self.root.join(ref_rel), &format!("{new_sha}\n"))?;
+        Ok(())
+    }
+}
+
+impl RefStore for LocalRefStore {
+    fn read_ref(&self, reference: &str) -> Result<Option<String>, ManifestError> {
+        let ref_rel = Self::normalize_branch_ref(reference)?;
+        self.read_normalized(&ref_rel)
+    }
+
+    fn compare_and_swap(
+        &self,
+        reference: &str,
+        expected: Option<&str>,
+        new_sha: &str,
+    ) -> Result<(), ManifestError> {
+        if !is_valid_sha(new_sha) {
+            return Err(ManifestError::InvalidCommitSha(new_sha.to_string()));
+        }
+        let ref_rel = Self::normalize_branch_ref(reference)?;
+        let _guard = self.acquire_lock()?;
+        let actual = self.read_normalized(&ref_rel)?;
+        if actual.as_deref() != expected {
+            return Err(ManifestError::RefConflict {
+                reference: ref_rel,
+                expected: expected.map(str::to_string),
+                actual,
+            });
+        }
+        write_atomic(&self.root.join(&ref_rel), &format!("{new_sha}\n"))?;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,25 +383,46 @@ impl ManifestEntry {
         object_path_for_sha(root, &self.object_sha)
     }
 
+    /// Relative storage key for `{root}/objects/sha256/<ab>/<object_sha>.parquet`.
+    pub fn object_rel_path(&self) -> String {
+        object_rel_path_for_sha(&self.object_sha)
+    }
+
     /// Expected materialized Hive view path under `root`:
     /// `{root}/views/{domain}/{dataset}/.../{object_sha}.parquet`.
     pub fn view_path(&self, root: &Path) -> PathBuf {
-        let mut path = root.join("views").join(&self.domain).join(&self.dataset);
+        let mut path = root.join("views");
+        for seg in self.view_rel_path().split('/') {
+            if seg != "views" {
+                path = path.join(seg);
+            }
+        }
+        path
+    }
+
+    /// Relative storage key for `views/{domain}/{dataset}/.../{object_sha}.parquet`.
+    pub fn view_rel_path(&self) -> String {
+        let mut parts = vec![
+            "views".to_string(),
+            self.domain.clone(),
+            self.dataset.clone(),
+        ];
         if let Some(ex) = &self.exchange {
-            path = path.join(format!("exchange={ex}"));
+            parts.push(format!("exchange={ex}"));
         }
         if let Some(ac) = &self.asset_class {
-            path = path.join(format!("asset_class={ac}"));
+            parts.push(format!("asset_class={ac}"));
         }
         if let Some(tf) = &self.timeframe {
-            path = path.join(format!("timeframe={tf}"));
+            parts.push(format!("timeframe={tf}"));
         }
         for part in self.time_bucket.split('/') {
             if !part.is_empty() {
-                path = path.join(part);
+                parts.push(part.to_string());
             }
         }
-        path.join(format!("{}.parquet", self.object_sha))
+        parts.push(format!("{}.parquet", self.object_sha));
+        parts.join("/")
     }
 
     /// Returns `true` when this entry matches every non-`None` filter coordinate.
@@ -279,6 +493,12 @@ pub fn object_path_for_sha(root: &Path, object_sha: &str) -> PathBuf {
         .join("sha256")
         .join(prefix)
         .join(format!("{object_sha}.parquet"))
+}
+
+/// Canonical relative CAS object key for a 64-hex SHA-256 digest.
+pub(crate) fn object_rel_path_for_sha(object_sha: &str) -> String {
+    let prefix = object_sha.get(..2).unwrap_or("00");
+    format!("objects/sha256/{prefix}/{object_sha}.parquet")
 }
 
 /// Validates that `sha` is a 64-character lowercase hexadecimal digest.
@@ -569,6 +789,142 @@ impl ManifestResolver {
         Ok(pairs.into_iter().map(|(_, path)| path).collect())
     }
 
+    /// Async [`LakehouseFs`] equivalent of [`Self::resolve_partition_entries`] returning
+    /// relative object keys without direct `std::fs` calls.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub async fn resolve_partition_entries_fs(
+        fs: &dyn LakehouseFs,
+        domain: &str,
+        dataset: &str,
+        exchange: Option<&str>,
+        asset_class: Option<&str>,
+        timeframe: Option<&str>,
+        time_bucket: Option<&str>,
+        reference: Option<&str>,
+    ) -> Result<(Option<ManifestCommit>, Vec<(ManifestEntry, String)>), ManifestError> {
+        let refs_list = fs.list("refs").await?;
+        let commits_list = fs.list("commits").await?;
+        if !refs_list.is_empty() || !commits_list.is_empty() {
+            let sha = resolve_ref_sha_fs(fs, reference).await?;
+            let commit_rel = format!("commits/{sha}.json");
+            let commit_bytes = match fs.get_bytes(&commit_rel).await {
+                Ok(b) => b,
+                Err(StorageError::NotFound(_)) => return Err(ManifestError::CommitNotFound(sha)),
+                Err(e) => return Err(ManifestError::Storage(e)),
+            };
+            let raw: RawCommitJson = serde_json::from_slice(&commit_bytes)?;
+            if raw.schema_version != LAKEHOUSE_SCHEMA_VERSION {
+                return Err(ManifestError::UnsupportedSchemaVersion {
+                    found: raw.schema_version,
+                    expected: LAKEHOUSE_SCHEMA_VERSION,
+                });
+            }
+            let as_of_ist = NaiveDate::parse_from_str(&raw.as_of_ist, "%Y-%m-%d").map_err(|e| {
+                ManifestError::BadValue(format!("invalid as_of_ist {:?}: {e}", raw.as_of_ist))
+            })?;
+            let commit = ManifestCommit {
+                commit_sha: sha.clone(),
+                parent_sha: raw.parent_sha,
+                tree_hash: raw.tree_hash.clone(),
+                created_at_utc: raw.created_at_utc,
+                as_of_ist,
+                schema_version: raw.schema_version,
+                summary: raw.summary,
+            };
+            let tree_rel = format!("trees/{}.json", commit.tree_hash);
+            let entries = match fs.get_bytes(&tree_rel).await {
+                Ok(tree_bytes) => {
+                    let raw_entries: Vec<RawManifestEntryJson> =
+                        serde_json::from_slice(&tree_bytes)?;
+                    raw_entries
+                        .into_iter()
+                        .map(parse_raw_entry)
+                        .collect::<Result<Vec<_>, _>>()?
+                }
+                Err(StorageError::NotFound(_)) => {
+                    if let Some(inline) = raw.entries {
+                        inline
+                            .into_iter()
+                            .map(parse_raw_entry)
+                            .collect::<Result<Vec<_>, _>>()?
+                    } else {
+                        let is_main = matches!(
+                            reference.map(str::trim),
+                            None | Some("" | "main" | "refs/heads/main")
+                        );
+                        let views_list = fs.list("views").await?;
+                        if is_main && !views_list.is_empty() {
+                            entries_from_view_keys(&views_list)
+                        } else {
+                            return Err(ManifestError::MissingTree {
+                                tree_hash: commit.tree_hash,
+                                commit_sha: commit.commit_sha,
+                            });
+                        }
+                    }
+                }
+                Err(e) => return Err(ManifestError::Storage(e)),
+            };
+
+            let mut matched = Vec::new();
+            for entry in entries {
+                if !entry.matches(
+                    domain,
+                    dataset,
+                    exchange,
+                    asset_class,
+                    timeframe,
+                    time_bucket,
+                ) {
+                    continue;
+                }
+                let obj_rel = entry.object_rel_path();
+                if fs.exists(&obj_rel).await? {
+                    matched.push((entry, obj_rel));
+                } else {
+                    let view_rel = entry.view_rel_path();
+                    if fs.exists(&view_rel).await? {
+                        matched.push((entry, view_rel));
+                    } else {
+                        return Err(ManifestError::MissingObject {
+                            object_sha: entry.object_sha,
+                            path: PathBuf::from(obj_rel),
+                        });
+                    }
+                }
+            }
+            return Ok((Some(commit), matched));
+        }
+
+        let views_list = fs.list("views").await?;
+        if !views_list.is_empty() {
+            let entries = entries_from_view_keys(&views_list);
+            let mut matched = Vec::new();
+            for entry in entries {
+                if !entry.matches(
+                    domain,
+                    dataset,
+                    exchange,
+                    asset_class,
+                    timeframe,
+                    time_bucket,
+                ) {
+                    continue;
+                }
+                let obj_rel = entry.object_rel_path();
+                let key = if fs.exists(&obj_rel).await? {
+                    obj_rel
+                } else {
+                    entry.view_rel_path()
+                };
+                matched.push((entry, key));
+            }
+            return Ok((None, matched));
+        }
+
+        Ok((None, Vec::new()))
+    }
+
     /// Loads `reference/aliases` rows from the resolved commit (or `{root}/views/reference/aliases`
     /// / `{root}/reference/aliases` fallback).
     pub fn load_aliases(
@@ -693,6 +1049,43 @@ impl ManifestResolver {
     }
 }
 
+async fn resolve_ref_sha_fs(
+    fs: &dyn LakehouseFs,
+    reference: Option<&str>,
+) -> Result<String, ManifestError> {
+    let raw = reference.map(str::trim).filter(|s| !s.is_empty());
+    let target = raw.unwrap_or("refs/heads/main");
+    if is_valid_sha(target) {
+        return Ok(target.to_string());
+    }
+    validate_ref_name(target)?;
+    let candidates = if target.starts_with("refs/") {
+        vec![target.to_string()]
+    } else {
+        vec![
+            format!("refs/heads/{target}"),
+            format!("refs/tags/{target}"),
+        ]
+    };
+    for candidate in candidates {
+        match fs.get_bytes(&candidate).await {
+            Ok(bytes) => {
+                let sha = String::from_utf8(bytes)
+                    .map_err(|e| ManifestError::BadValue(format!("non-utf8 ref {candidate}: {e}")))?
+                    .trim()
+                    .to_string();
+                if !is_valid_sha(&sha) {
+                    return Err(ManifestError::InvalidCommitSha(sha));
+                }
+                return Ok(sha);
+            }
+            Err(StorageError::NotFound(_)) => continue,
+            Err(e) => return Err(ManifestError::Storage(e)),
+        }
+    }
+    Err(ManifestError::RefNotFound(target.to_string()))
+}
+
 /// Resolves Parquet paths for flat projection readers (`block_deals`, `filings`, etc.):
 /// checks v3 manifest / `views/` first, then `{root}/{domain}/{dataset}`, and finally
 /// `{root}/catalog/{legacy_subdir}` only when `legacy_fallback` is `true`.
@@ -803,17 +1196,14 @@ pub fn write_cas_batch(
     Ok(sha)
 }
 
-/// Atomically writes `{root}/trees/<tree_hash>.json`, `{root}/commits/<commit_sha>.json`,
-/// and updates `refs/heads/<branch>` (default `"main"`).
-pub fn commit_entries(
+fn prepare_commit_artifacts(
     root: &Path,
     summary: &str,
     as_of_ist: NaiveDate,
     mut entries: Vec<ManifestEntry>,
-    parent: Option<&ManifestCommit>,
-    branch: Option<&str>,
-) -> Result<ManifestCommit, ManifestError> {
-    entries.sort_by_key(|a| (a.min_ts, a.max_ts));
+    parent_sha: Option<String>,
+) -> Result<(String, ManifestCommit), ManifestError> {
+    entries.sort_by(entry_sort_cmp);
     for pair in entries.windows(2) {
         let (prev, curr) = (&pair[0], &pair[1]);
         if (curr.min_ts, curr.max_ts) < (prev.min_ts, prev.max_ts) {
@@ -850,7 +1240,6 @@ pub fn commit_entries(
     }
 
     let created_at_utc = format_iso_utc(Utc::now());
-    let parent_sha = parent.map(|p| p.commit_sha.clone());
     let commit_canonical_map = serde_json::json!({
         "as_of_ist": as_of_ist.format("%Y-%m-%d").to_string(),
         "created_at_utc": created_at_utc,
@@ -863,8 +1252,25 @@ pub fn commit_entries(
     let commit_sha = sha256_hex(commit_canonical.as_bytes());
 
     let commit_path = root.join("commits").join(format!("{commit_sha}.json"));
-    write_atomic(&commit_path, &format!("{commit_canonical}\n"))?;
+    if !commit_path.exists() {
+        write_atomic(&commit_path, &format!("{commit_canonical}\n"))?;
+    }
 
+    Ok((
+        commit_sha.clone(),
+        ManifestCommit {
+            commit_sha,
+            parent_sha,
+            tree_hash,
+            created_at_utc,
+            as_of_ist,
+            schema_version: LAKEHOUSE_SCHEMA_VERSION,
+            summary: summary.to_string(),
+        },
+    ))
+}
+
+fn normalize_branch_target(branch: Option<&str>) -> Result<String, ManifestError> {
     let branch_name = branch.unwrap_or("main").trim();
     let ref_rel = if branch_name.starts_with("refs/") {
         branch_name.to_string()
@@ -872,20 +1278,58 @@ pub fn commit_entries(
         format!("refs/heads/{branch_name}")
     };
     validate_ref_name(&ref_rel)?;
-    write_atomic(&root.join(&ref_rel), &format!("{commit_sha}\n"))?;
-
-    Ok(ManifestCommit {
-        commit_sha,
-        parent_sha,
-        tree_hash,
-        created_at_utc,
-        as_of_ist,
-        schema_version: LAKEHOUSE_SCHEMA_VERSION,
-        summary: summary.to_string(),
-    })
+    Ok(ref_rel)
 }
 
-/// Pins `refs/tags/<tag>` to `commit_sha`.
+/// Atomically writes `{root}/trees/<tree_hash>.json`, `{root}/commits/<commit_sha>.json`,
+/// and updates `refs/heads/<branch>` (default `"main"`) under `{root}/.refs.lock`.
+///
+/// When `parent` is `Some`, enforces compare-and-swap via [`LocalRefStore::compare_and_swap`].
+/// For strict CAS even on initial branch creation (`expected_parent = None`), use
+/// [`commit_entries_cas`].
+pub fn commit_entries(
+    root: &Path,
+    summary: &str,
+    as_of_ist: NaiveDate,
+    entries: Vec<ManifestEntry>,
+    parent: Option<&ManifestCommit>,
+    branch: Option<&str>,
+) -> Result<ManifestCommit, ManifestError> {
+    let ref_rel = normalize_branch_target(branch)?;
+    let parent_sha = parent.map(|p| p.commit_sha.clone());
+    let (commit_sha, commit) =
+        prepare_commit_artifacts(root, summary, as_of_ist, entries, parent_sha.clone())?;
+    let store = LocalRefStore::new(root);
+    if let Some(expected) = parent_sha.as_deref() {
+        store.compare_and_swap(&ref_rel, Some(expected), &commit_sha)?;
+    } else {
+        store.write_under_lock(&ref_rel, &commit_sha)?;
+    }
+    Ok(commit)
+}
+
+/// Atomically commits `entries` and updates `branch` (default `"main"`) strictly via
+/// compare-and-swap against `expected_parent`.
+///
+/// Unlike [`commit_entries`], passing `expected_parent = None` requires the target ref not
+/// to exist yet, returning [`ManifestError::RefConflict`] if another writer raced ahead.
+pub fn commit_entries_cas(
+    root: &Path,
+    summary: &str,
+    as_of_ist: NaiveDate,
+    entries: Vec<ManifestEntry>,
+    expected_parent: Option<&ManifestCommit>,
+    branch: Option<&str>,
+) -> Result<ManifestCommit, ManifestError> {
+    let ref_rel = normalize_branch_target(branch)?;
+    let parent_sha = expected_parent.map(|p| p.commit_sha.clone());
+    let (commit_sha, commit) =
+        prepare_commit_artifacts(root, summary, as_of_ist, entries, parent_sha.clone())?;
+    LocalRefStore::new(root).compare_and_swap(&ref_rel, parent_sha.as_deref(), &commit_sha)?;
+    Ok(commit)
+}
+
+/// Pins `refs/tags/<tag>` to `commit_sha` under `{root}/.refs.lock`.
 pub fn create_tag(root: &Path, tag: &str, commit_sha: &str) -> Result<(), ManifestError> {
     if !is_valid_sha(commit_sha) {
         return Err(ManifestError::InvalidCommitSha(commit_sha.to_string()));
@@ -896,7 +1340,7 @@ pub fn create_tag(root: &Path, tag: &str, commit_sha: &str) -> Result<(), Manife
         format!("refs/tags/{tag}")
     };
     validate_ref_name(&rel)?;
-    write_atomic(&root.join(rel), &format!("{commit_sha}\n"))?;
+    LocalRefStore::new(root).write_under_lock(&rel, commit_sha)?;
     Ok(())
 }
 
@@ -985,7 +1429,7 @@ fn scan_views_as_entries(root: &Path) -> Result<Vec<ManifestEntry>, ManifestErro
     let views_dir = root.join("views");
     let mut files = Vec::new();
     collect_parquet_files_recursive(&views_dir, &mut files)?;
-    let mut entries = Vec::with_capacity(files.len());
+    let mut keys = Vec::with_capacity(files.len());
     for file in files {
         let Ok(rel) = file.strip_prefix(&views_dir) else {
             continue;
@@ -994,12 +1438,29 @@ fn scan_views_as_entries(root: &Path) -> Result<Vec<ManifestEntry>, ManifestErro
             .components()
             .filter_map(|c| c.as_os_str().to_str().map(str::to_string))
             .collect();
+        if parts.len() >= 3 {
+            keys.push(format!("views/{}", parts.join("/")));
+        }
+    }
+    Ok(entries_from_view_keys(&keys))
+}
+
+fn entries_from_view_keys(keys: &[String]) -> Vec<ManifestEntry> {
+    let mut entries = Vec::new();
+    for key in keys {
+        if !key.ends_with(".parquet") {
+            continue;
+        }
+        let Some(stripped) = key.strip_prefix("views/") else {
+            continue;
+        };
+        let parts: Vec<&str> = stripped.split('/').filter(|s| !s.is_empty()).collect();
         if parts.len() < 3 {
             continue;
         }
-        let domain = parts[0].clone();
-        let dataset = parts[1].clone();
-        let file_stem = Path::new(&parts[parts.len() - 1])
+        let domain = parts[0].to_string();
+        let dataset = parts[1].to_string();
+        let file_stem = Path::new(parts[parts.len() - 1])
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or_default()
@@ -1014,10 +1475,10 @@ fn scan_views_as_entries(root: &Path) -> Result<Vec<ManifestEntry>, ManifestErro
                     "exchange" => exchange = Some(v.to_string()),
                     "asset_class" => asset_class = Some(v.to_string()),
                     "timeframe" => timeframe = Some(v.to_string()),
-                    _ => bucket_parts.push(seg.clone()),
+                    _ => bucket_parts.push((*seg).to_string()),
                 }
             } else {
-                bucket_parts.push(seg.clone());
+                bucket_parts.push((*seg).to_string());
             }
         }
         let time_bucket = bucket_parts.join("/");
@@ -1036,8 +1497,8 @@ fn scan_views_as_entries(root: &Path) -> Result<Vec<ManifestEntry>, ManifestErro
             sort_key: "(instrument_uid, ts)".to_string(),
         });
     }
-    entries.sort_by_key(|a| (a.min_ts, a.max_ts));
-    Ok(entries)
+    entries.sort_by(entry_sort_cmp);
+    entries
 }
 
 fn bounds_from_time_bucket(time_bucket: &str) -> (DateTime<Utc>, DateTime<Utc>) {

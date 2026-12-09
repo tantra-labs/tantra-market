@@ -12,6 +12,8 @@ pub mod canonical;
 /// Options-chain enumeration/reader (gap 0001).
 pub mod chain;
 pub mod dataset;
+/// Minute-level intraday option-chain timeseries and rolling continuous futures OI readers (gap 0020).
+pub mod derivatives;
 pub mod export;
 /// Data import sources and loaders
 pub mod import;
@@ -31,6 +33,8 @@ pub mod reader;
 /// Live tick recorder daemon flushing to the lakehouse.
 pub mod recorder;
 pub mod reference_price_bands;
+/// Object-store / filesystem abstraction (`LakehouseFs`) and byte-bounded LRU cache (`ByteLruCache`).
+pub mod storage;
 pub mod ticks;
 
 pub use buildup::{BuildupAnalyzer, BuildupClass, BuildupReader, BuildupSignal, classify_buildup};
@@ -38,6 +42,14 @@ pub use chain::InstrumentChainReader;
 pub use dataset::{
     ColumnarSlice, ColumnarSliceBuilder, Dataset, DatasetBuildError, DatasetChunk, DatasetFeed,
     StreamedDatasetFeed,
+};
+pub use derivatives::{
+    DerivativesStoreError, FuturesContinuousOiReader, FuturesContinuousOiRow,
+    IntradayChainOiSummaryPoint, IntradayChainSnapshot, IntradayChainStrikeRow,
+    IntradayChainTimeseriesReader, IntradayStraddlePoint, LakehouseDerivativesReader,
+    extract_intraday_straddle, futures_continuous_oi_batch, futures_continuous_oi_schema,
+    intraday_chain_batch, intraday_chain_schema, summarize_intraday_oi,
+    write_futures_continuous_oi_file, write_intraday_chain_file,
 };
 pub use export::{
     CsvReportWriter, ExportError, JsonReportWriter, MarkdownReportWriter, ReportWriter,
@@ -84,10 +96,11 @@ pub use lakehouse::{
     CompactionReport, Lakehouse, LakehouseCompression, LakehouseError, bar_schema_v2,
     bar_schema_v3, tick_schema_v2, tick_schema_v3,
 };
-pub use live_quotes::LiveQuoteStore;
+pub use live_quotes::{DEFAULT_CHAIN_RING_CAPACITY, LiveQuoteStore};
 pub use manifest::{
-    InstrumentAlias, LAKEHOUSE_SCHEMA_VERSION, ManifestCommit, ManifestEntry, ManifestError,
-    ManifestResolver, commit_entries, create_tag, write_cas_batch,
+    InstrumentAlias, LAKEHOUSE_SCHEMA_VERSION, LocalRefStore, ManifestCommit, ManifestEntry,
+    ManifestError, ManifestResolver, RefStore, commit_entries, commit_entries_cas, create_tag,
+    write_cas_batch,
 };
 pub use open_interest::{
     InMemoryOpenInterestStore, OI_DIR, OiStoreError, OpenInterestSnapshot, OpenInterestStore,
@@ -102,6 +115,9 @@ pub use reader::{DatasetReader, ReaderError};
 pub use recorder::{RecorderConfig, RecorderStats, TickRecorder};
 pub use reference_price_bands::{
     PriceBandProjectionError, PriceBandProjectionReader, PriceBandRead,
+};
+pub use storage::{
+    ByteLruCache, DEFAULT_CACHE_BYTES, LakehouseFs, LocalFs, MemoryLakehouseFs, StorageError,
 };
 pub use ticks::InMemoryTickReader;
 

@@ -1,45 +1,37 @@
 //! A Parquet-backed tick store: the persistent half of the quote/trade tick input an
 //! `fill_model = l2` run matches against (ADR 0030, "no parquet tick store yet").
 //!
-//! [`ParquetTickStore`] reads a directory of tick files — `{root}/ticks/*.parquet`, read in
-//! file-name order and merged — and answers the [`TickReader`] port as of a half-open
-//! `[from, to)` range. The layout leaves room for a later date- or instrument-partitioned
-//! directory; today every file under `ticks/` is read.
-//!
-//! [`write_tick_file`] is the producer: it lays out the quotes and trades it is given (quotes
-//! first, each kind in input order) as one Parquet file. The reader sorts by `ts_event` (stable
-//! for ties), so the writer's order only decides ties.
-//!
-//! # Tick columns
-//!
-//! Every row is one tick tagged by `kind` (`quote` or `trade`). `symbol`, `exchange` and
-//! `kind` are UTF8; `ts_event` and `ts_init` are unix nanoseconds as `Int64` (`ts_init` is
-//! nullable and defaults to `ts_event`); `bid_price`, `ask_price`, `bid_size`, `ask_size`,
-//! `price` and `size` are `Float64`; `aggressor` (one of `buyer`, `seller`, `no_aggressor`)
-//! and `trade_id` are UTF8. The columns a row's kind does not use are null. A quote row must
-//! carry the four quote prices/sizes; a trade row its price, size, aggressor and trade id.
-//!
-//! The reader is `Send + Sync` and does all I/O once, at [`open`](ParquetTickStore::open), like
-//! [`CatalogInstrumentMaster`](crate::CatalogInstrumentMaster); every answer is a pure
-//! function of the loaded ticks. A store with no files, or files with no ticks, answers
-//! [`PortError::Unsupported`] rather than inventing an empty series.
+//! [`ParquetTickStore`] supports both eager startup ([`ParquetTickStore::open`],
+//! [`ParquetTickStore::open_async`]) and lazy partition-pruned, byte-LRU-cached reads over
+//! [`LakehouseFs`] ([`ParquetTickStore::open_lazy`], [`ParquetTickStore::open_fs`]).
+//! Lazy mode indexes `{root}/ticks/` (including Hive `exchange=/date=/symbol.parquet` layouts)
+//! without decoding `.parquet` payloads until a query arrives, runs Parquet decode in
+//! `tokio::task::spawn_blocking`, and bounds decoded partition RAM via [`ByteLruCache`].
 
 use std::fs::File;
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use arrow::array::{Array, ArrayRef, Float64Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
-use rust_decimal::Decimal;
-use tantra_core::{Exchange, InstrumentId, Price, Quantity};
-
-use crate::ports::{DepthReader, DepthSnapshot, PortError, PortResult, TickReader, TickRequest};
-use crate::wire::{AggressorSide, QuoteTick, TradeId, TradeTick, UnixNanos};
+use chrono::{Duration as ChronoDuration, NaiveDate};
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use rust_decimal::Decimal;
+use tantra_core::{Exchange, InstrumentId, Price, Quantity};
 use thiserror::Error;
+
+use crate::manifest::collect_parquet_files_recursive;
+use crate::ports::{DepthReader, DepthSnapshot, PortError, PortResult, TickReader, TickRequest};
+use crate::storage::{
+    ByteLruCache, DEFAULT_CACHE_BYTES, LakehouseFs, LocalFs, StorageError,
+    parquet_builder_from_bytes,
+};
+use crate::wire::{AggressorSide, QuoteTick, TradeId, TradeTick, UnixNanos};
 
 /// The directory under a store root that holds the tick Parquet files.
 pub const TICK_DIR: &str = "ticks";
@@ -70,6 +62,9 @@ pub enum TickStoreError {
     /// The store directory or one of its files could not be read or written.
     #[error("cannot access tick store: {0}")]
     Io(#[from] std::io::Error),
+    /// Abstract storage backend failure.
+    #[error("storage error: {0}")]
+    Storage(#[from] StorageError),
     /// A `.parquet` file could not be decoded.
     #[error("parquet error: {0}")]
     Parquet(#[from] parquet::errors::ParquetError),
@@ -116,21 +111,43 @@ pub struct DepthTick {
     pub snapshot: DepthSnapshot,
 }
 
-/// An in-memory view of a directory of tick Parquet files (ADR 0030).
-#[derive(Clone, Debug, Default)]
-pub struct ParquetTickStore {
+#[derive(Clone, Debug)]
+struct DecodedTickPartition {
     quotes: Vec<QuoteTick>,
     trades: Vec<TradeTick>,
     depth: Vec<DepthTick>,
 }
 
+#[derive(Clone, Debug)]
+struct LazyTickPartition {
+    rel_path: String,
+    exchange: Option<Exchange>,
+    hive_date: Option<NaiveDate>,
+    symbol_hint: Option<String>,
+}
+
+#[derive(Debug)]
+struct LazyTickIndex {
+    fs: Arc<dyn LakehouseFs>,
+    partitions: Vec<LazyTickPartition>,
+    cache: Mutex<ByteLruCache<String, DecodedTickPartition>>,
+    decoded_count: AtomicU64,
+}
+
+/// A view over a directory or object store of tick Parquet files (ADR 0030, gap 0013).
+#[derive(Clone, Debug, Default)]
+pub struct ParquetTickStore {
+    quotes: Vec<QuoteTick>,
+    trades: Vec<TradeTick>,
+    depth: Vec<DepthTick>,
+    lazy: Option<Arc<LazyTickIndex>>,
+}
+
 impl ParquetTickStore {
-    /// Loads every `*.parquet` file under `{root}/ticks/`.
+    /// Eagerly loads every `*.parquet` file under `{root}/ticks/`.
     ///
-    /// This blocks on I/O once, at start-up. Files are read in name order; ticks from every
-    /// file are merged and sorted by `ts_event` (stable, so a tie keeps file and row order).
-    /// A missing store directory is an error; a present but empty store answers
-    /// [`PortError::Unsupported`] on every read.
+    /// For bounded-memory lazy loading over large datasets, prefer [`ParquetTickStore::open_lazy`]
+    /// or [`ParquetTickStore::open_fs`].
     pub fn open(root: &Path) -> Result<Self, TickStoreError> {
         let dir = root.join(TICK_DIR);
         let mut paths = Vec::new();
@@ -154,12 +171,118 @@ impl ParquetTickStore {
             quotes,
             trades,
             depth,
+            lazy: None,
         })
     }
 
-    /// The quotes, trades and depth snapshots loaded, for tests and inspection.
+    /// Opens an eager store off the async executor thread via `tokio::task::spawn_blocking`.
+    pub async fn open_async(root: &Path) -> Result<Self, TickStoreError> {
+        let root_buf = root.to_path_buf();
+        tokio::task::spawn_blocking(move || Self::open(&root_buf))
+            .await
+            .map_err(|e| TickStoreError::Io(std::io::Error::other(e)))?
+    }
+
+    /// Indexes `{root}/ticks/` lazily without reading any `.parquet` payloads into RAM at open,
+    /// using [`DEFAULT_CACHE_BYTES`] for the decoded partition LRU cache.
+    pub fn open_lazy(root: &Path) -> Result<Self, TickStoreError> {
+        Self::open_lazy_with_cache(root, DEFAULT_CACHE_BYTES)
+    }
+
+    /// Indexes `{root}/ticks/` (including Hive `exchange=/date=/symbol.parquet` layouts) lazily,
+    /// bounding cached partition memory to `max_cache_bytes`.
+    pub fn open_lazy_with_cache(
+        root: &Path,
+        max_cache_bytes: usize,
+    ) -> Result<Self, TickStoreError> {
+        let dir = root.join(TICK_DIR);
+        if !dir.is_dir() {
+            return Err(TickStoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("tick directory {} not found", dir.display()),
+            )));
+        }
+        let mut abs_paths = Vec::new();
+        collect_parquet_files_recursive(&dir, &mut abs_paths)?;
+        abs_paths.sort();
+        let mut keys = Vec::with_capacity(abs_paths.len());
+        for abs in abs_paths {
+            if let Ok(rel) = abs.strip_prefix(root) {
+                let parts: Vec<String> = rel
+                    .components()
+                    .filter_map(|c| c.as_os_str().to_str().map(str::to_string))
+                    .collect();
+                if !parts.is_empty() {
+                    keys.push(parts.join("/"));
+                }
+            }
+        }
+        let partitions = keys
+            .into_iter()
+            .filter(|k| k.ends_with(".parquet"))
+            .map(parse_tick_partition_key)
+            .collect();
+        Ok(Self {
+            quotes: Vec::new(),
+            trades: Vec::new(),
+            depth: Vec::new(),
+            lazy: Some(Arc::new(LazyTickIndex {
+                fs: Arc::new(LocalFs::new(root)),
+                partitions,
+                cache: Mutex::new(ByteLruCache::new(max_cache_bytes)),
+                decoded_count: AtomicU64::new(0),
+            })),
+        })
+    }
+
+    /// Indexes tick Parquet objects over any [`LakehouseFs`] implementation (`LocalFs`,
+    /// [`crate::MemoryLakehouseFs`], or future object-store adapters) lazily with a byte-LRU cache.
+    pub async fn open_fs(
+        fs: Arc<dyn LakehouseFs>,
+        max_cache_bytes: usize,
+    ) -> Result<Self, TickStoreError> {
+        let keys = fs.list(TICK_DIR).await?;
+        let partitions: Vec<LazyTickPartition> = keys
+            .into_iter()
+            .filter(|k| k.ends_with(".parquet"))
+            .map(parse_tick_partition_key)
+            .collect();
+        Ok(Self {
+            quotes: Vec::new(),
+            trades: Vec::new(),
+            depth: Vec::new(),
+            lazy: Some(Arc::new(LazyTickIndex {
+                fs,
+                partitions,
+                cache: Mutex::new(ByteLruCache::new(max_cache_bytes)),
+                decoded_count: AtomicU64::new(0),
+            })),
+        })
+    }
+
+    /// The quotes, trades and depth snapshots eagerly loaded, for tests and inspection.
     pub fn len(&self) -> (usize, usize, usize) {
         (self.quotes.len(), self.trades.len(), self.depth.len())
+    }
+
+    /// Number of partitions currently indexed (for lazy stores) or `0` when eager.
+    pub fn indexed_partitions(&self) -> usize {
+        self.lazy.as_ref().map_or(0, |l| l.partitions.len())
+    }
+
+    /// Number of Parquet partition decodes performed since opening (counts cache misses).
+    pub fn partitions_decoded(&self) -> u64 {
+        self.lazy
+            .as_ref()
+            .map_or(0, |l| l.decoded_count.load(Ordering::Relaxed))
+    }
+
+    /// Cache telemetry `(current_bytes, max_bytes, evictions)` when opened in lazy mode.
+    pub fn cache_stats(&self) -> Option<(usize, usize, u64)> {
+        self.lazy.as_ref().map(|l| {
+            let guard = l.cache.lock().unwrap_or_else(|e| e.into_inner());
+            (guard.current_bytes(), guard.max_bytes(), guard.evictions())
+        })
     }
 
     /// Borrowed quotes and trades, for the canonical bridge in [`crate::canonical`].
@@ -167,8 +290,11 @@ impl ParquetTickStore {
         (&self.quotes, &self.trades)
     }
 
-    /// Returns `true` when the store holds no ticks at all.
+    /// Returns `true` when the store holds no ticks or indexed partitions.
     pub fn is_empty(&self) -> bool {
+        if let Some(lazy) = &self.lazy {
+            return lazy.partitions.is_empty();
+        }
         self.quotes.is_empty() && self.trades.is_empty() && self.depth.is_empty()
     }
 
@@ -180,6 +306,97 @@ impl ParquetTickStore {
         }
         Ok(())
     }
+
+    async fn load_or_get_partition(
+        lazy: &LazyTickIndex,
+        rel_path: &str,
+    ) -> PortResult<Arc<DecodedTickPartition>> {
+        {
+            let mut cache = lazy.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = cache.get(&rel_path.to_string()) {
+                return Ok(hit);
+            }
+        }
+        let raw = lazy
+            .fs
+            .get_bytes(rel_path)
+            .await
+            .map_err(TickStoreError::from)?;
+        let byte_len = raw.len();
+        let name = Path::new(rel_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let decoded = tokio::task::spawn_blocking(move || decode_tick_bytes(raw, &name))
+            .await
+            .map_err(|e| PortError::Internal(format!("tick decode task failed: {e}")))??;
+        lazy.decoded_count.fetch_add(1, Ordering::Relaxed);
+        let arc = Arc::new(decoded);
+        let mut cache = lazy.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.insert(rel_path.to_string(), Arc::clone(&arc), byte_len);
+        Ok(arc)
+    }
+}
+
+fn parse_tick_partition_key(rel_path: String) -> LazyTickPartition {
+    let mut exchange = None;
+    let mut hive_date = None;
+    let mut is_hive = false;
+    for seg in rel_path.split('/') {
+        if let Some(ex_str) = seg.strip_prefix("exchange=") {
+            exchange = Exchange::from_str(ex_str).ok();
+            is_hive = true;
+        } else if let Some(date_str) = seg.strip_prefix("date=") {
+            hive_date = NaiveDate::parse_from_str(date_str, "%Y-%m-%d").ok();
+            is_hive = true;
+        }
+    }
+    let symbol_hint = if is_hive {
+        Path::new(&rel_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|name| name.strip_suffix(".parquet"))
+            .map(|stem| {
+                stem.split_once(".part-")
+                    .map_or(stem, |(sym, _)| sym)
+                    .to_string()
+            })
+    } else {
+        None
+    };
+    LazyTickPartition {
+        rel_path,
+        exchange,
+        hive_date,
+        symbol_hint,
+    }
+}
+
+fn partition_matches_request(part: &LazyTickPartition, req: &TickRequest) -> bool {
+    if let Some(ex) = part.exchange
+        && ex != req.instrument().exchange()
+    {
+        return false;
+    }
+    if let Some(sym) = &part.symbol_hint
+        && !sym.eq_ignore_ascii_case(req.instrument().symbol())
+    {
+        return false;
+    }
+    if let Some(d) = part.hive_date {
+        // Hive `date=D` partitions are keyed by IST date (`UTC+05:30`); keep any date whose
+        // conservative [D - 1d, D + 1d] window overlaps `[from, to)` so both IST and UTC writers work.
+        let min_date = req
+            .from()
+            .map(|f| f.to_datetime().date_naive() - ChronoDuration::days(1));
+        let max_date = req
+            .to()
+            .map(|t| t.to_datetime().date_naive() + ChronoDuration::days(1));
+        if min_date.is_some_and(|lo| d < lo) || max_date.is_some_and(|hi| d > hi) {
+            return false;
+        }
+    }
+    true
 }
 
 fn in_range(t: UnixNanos, request: &TickRequest) -> bool {
@@ -190,6 +407,27 @@ fn in_range(t: UnixNanos, request: &TickRequest) -> bool {
 impl TickReader for ParquetTickStore {
     async fn read_quotes(&self, request: &TickRequest) -> PortResult<Vec<QuoteTick>> {
         self.check_held()?;
+        if let Some(lazy) = &self.lazy {
+            let mut out = Vec::new();
+            for part in &lazy.partitions {
+                if !partition_matches_request(part, request) {
+                    continue;
+                }
+                let decoded = Self::load_or_get_partition(lazy, &part.rel_path).await?;
+                out.extend(
+                    decoded
+                        .quotes
+                        .iter()
+                        .filter(|q| {
+                            q.instrument_id() == request.instrument()
+                                && in_range(q.ts_event(), request)
+                        })
+                        .cloned(),
+                );
+            }
+            out.sort_by_key(QuoteTick::ts_event);
+            return Ok(out);
+        }
         Ok(self
             .quotes
             .iter()
@@ -202,6 +440,27 @@ impl TickReader for ParquetTickStore {
 
     async fn read_trades(&self, request: &TickRequest) -> PortResult<Vec<TradeTick>> {
         self.check_held()?;
+        if let Some(lazy) = &self.lazy {
+            let mut out = Vec::new();
+            for part in &lazy.partitions {
+                if !partition_matches_request(part, request) {
+                    continue;
+                }
+                let decoded = Self::load_or_get_partition(lazy, &part.rel_path).await?;
+                out.extend(
+                    decoded
+                        .trades
+                        .iter()
+                        .filter(|t| {
+                            t.instrument_id() == request.instrument()
+                                && in_range(t.ts_event(), request)
+                        })
+                        .cloned(),
+                );
+            }
+            out.sort_by_key(TradeTick::ts_event);
+            return Ok(out);
+        }
         Ok(self
             .trades
             .iter()
@@ -214,13 +473,49 @@ impl TickReader for ParquetTickStore {
 }
 
 /// The latest persisted order-book snapshot for an instrument, truncated to `levels`.
-///
-/// The parquet lakehouse's depth ticks (written by [`write_depth_file`] from live broker
-/// full-mode `Tick::Depth` frames — zerodha's ten entries, dhan's five) are the real L2
-/// source this store serves (closes `tantra-market/docs/gaps/0006`).
 #[async_trait]
 impl DepthReader for ParquetTickStore {
     async fn read_depth(&self, id: &InstrumentId, levels: usize) -> PortResult<DepthSnapshot> {
+        if let Some(lazy) = &self.lazy {
+            if lazy.partitions.is_empty() {
+                return Err(PortError::Unsupported(
+                    "this store holds no depth ticks".into(),
+                ));
+            }
+            let mut matching_depth = Vec::new();
+            for part in &lazy.partitions {
+                if part.exchange.is_some_and(|e| e != id.exchange()) {
+                    continue;
+                }
+                if part
+                    .symbol_hint
+                    .as_ref()
+                    .is_some_and(|s| !s.eq_ignore_ascii_case(id.symbol()))
+                {
+                    continue;
+                }
+                let decoded = Self::load_or_get_partition(lazy, &part.rel_path).await?;
+                matching_depth.extend(
+                    decoded
+                        .depth
+                        .iter()
+                        .filter(|tick| tick.instrument == *id)
+                        .cloned(),
+                );
+            }
+            matching_depth.sort_by_key(|d| d.ts_event);
+            return match matching_depth.last() {
+                Some(tick) => {
+                    let mut snapshot = tick.snapshot.clone();
+                    snapshot.bids.truncate(levels);
+                    snapshot.asks.truncate(levels);
+                    Ok(snapshot)
+                }
+                None => Err(PortError::Unsupported(format!(
+                    "{id} has no order-book depth in this store"
+                ))),
+            };
+        }
         if self.depth.is_empty() {
             return Err(PortError::Unsupported(
                 "this store holds no depth ticks".into(),
@@ -298,23 +593,18 @@ pub fn write_tick_file(
         trade_ids.push(Some(t.trade_id().as_str()));
     }
 
-    let ints = |values: Vec<i64>| -> ArrayRef { std::sync::Arc::new(Int64Array::from(values)) };
-    let opt_ints =
-        |values: Vec<Option<i64>>| -> ArrayRef { std::sync::Arc::new(Int64Array::from(values)) };
-    let floats =
-        |values: Vec<Option<f64>>| -> ArrayRef { std::sync::Arc::new(Float64Array::from(values)) };
-    let strings =
-        |values: Vec<&str>| -> ArrayRef { std::sync::Arc::new(StringArray::from(values)) };
-    let owned_strings = |values: Vec<String>| -> ArrayRef {
-        std::sync::Arc::new(StringArray::from_iter_values(values))
-    };
+    let ints = |values: Vec<i64>| -> ArrayRef { Arc::new(Int64Array::from(values)) };
+    let opt_ints = |values: Vec<Option<i64>>| -> ArrayRef { Arc::new(Int64Array::from(values)) };
+    let floats = |values: Vec<Option<f64>>| -> ArrayRef { Arc::new(Float64Array::from(values)) };
+    let strings = |values: Vec<&str>| -> ArrayRef { Arc::new(StringArray::from(values)) };
+    let owned_strings =
+        |values: Vec<String>| -> ArrayRef { Arc::new(StringArray::from_iter_values(values)) };
     let opt_strings =
-        |values: Vec<Option<&str>>| -> ArrayRef { std::sync::Arc::new(StringArray::from(values)) };
-    let opt_owned = |values: Vec<Option<String>>| -> ArrayRef {
-        std::sync::Arc::new(StringArray::from_iter(values))
-    };
+        |values: Vec<Option<&str>>| -> ArrayRef { Arc::new(StringArray::from(values)) };
+    let opt_owned =
+        |values: Vec<Option<String>>| -> ArrayRef { Arc::new(StringArray::from_iter(values)) };
     let null_depth_jsons = |n: usize| -> ArrayRef {
-        std::sync::Arc::new(StringArray::from_iter(std::iter::repeat_n(None::<&str>, n)))
+        Arc::new(StringArray::from_iter(std::iter::repeat_n(None::<&str>, n)))
     };
 
     let n = kinds.len();
@@ -334,7 +624,7 @@ pub fn write_tick_file(
         opt_strings(trade_ids),
         null_depth_jsons(n),
     ];
-    let schema = std::sync::Arc::new(tick_schema());
+    let schema = Arc::new(tick_schema());
     let batch = RecordBatch::try_new(schema.clone(), columns)?;
     let mut writer = ArrowWriter::try_new(File::create(path)?, schema, None)?;
     writer.write(&batch)?;
@@ -343,9 +633,6 @@ pub fn write_tick_file(
 }
 
 /// Serializes an order-book snapshot to the `depth_json` tick column.
-///
-/// Prices and sizes are string-encoded exact decimals, so no `f64` crosses the
-/// parquet boundary (the zero-floats policy).
 fn depth_json(snapshot: &DepthSnapshot) -> String {
     let level = |levels: &[(Price, Quantity)]| -> Vec<serde_json::Value> {
         levels
@@ -424,9 +711,6 @@ fn parse_depth_json(raw: &str, file: &str, row: usize) -> Result<DepthSnapshot, 
 }
 
 /// Writes `depth` order-book snapshots, in the order given, as one tick file at `path`.
-///
-/// Like [`write_tick_file`], this creates the parent directory and overwrites an existing
-/// file; the reader sorts by `ts_event`, so the order here only decides ties.
 pub fn write_depth_file(path: &Path, depth: &[DepthTick]) -> Result<(), TickStoreError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -446,20 +730,16 @@ pub fn write_depth_file(path: &Path, depth: &[DepthTick]) -> Result<(), TickStor
         depth_jsons.push(Some(depth_json(&tick.snapshot)));
     }
 
-    let ints = |values: Vec<i64>| -> ArrayRef { std::sync::Arc::new(Int64Array::from(values)) };
-    let opt_ints =
-        |values: Vec<Option<i64>>| -> ArrayRef { std::sync::Arc::new(Int64Array::from(values)) };
-    let opt_owned = |values: Vec<Option<String>>| -> ArrayRef {
-        std::sync::Arc::new(StringArray::from_iter(values))
-    };
-    let strings =
-        |values: Vec<&str>| -> ArrayRef { std::sync::Arc::new(StringArray::from(values)) };
+    let ints = |values: Vec<i64>| -> ArrayRef { Arc::new(Int64Array::from(values)) };
+    let opt_ints = |values: Vec<Option<i64>>| -> ArrayRef { Arc::new(Int64Array::from(values)) };
+    let opt_owned =
+        |values: Vec<Option<String>>| -> ArrayRef { Arc::new(StringArray::from_iter(values)) };
+    let strings = |values: Vec<&str>| -> ArrayRef { Arc::new(StringArray::from(values)) };
 
     let empty_floats: Vec<Option<f64>> = vec![None; depth.len()];
-    let floats =
-        |values: Vec<Option<f64>>| -> ArrayRef { std::sync::Arc::new(Float64Array::from(values)) };
+    let floats = |values: Vec<Option<f64>>| -> ArrayRef { Arc::new(Float64Array::from(values)) };
     let null_strings = || -> ArrayRef {
-        std::sync::Arc::new(StringArray::from_iter(std::iter::repeat_n(
+        Arc::new(StringArray::from_iter(std::iter::repeat_n(
             None::<&str>,
             depth.len(),
         )))
@@ -467,7 +747,7 @@ pub fn write_depth_file(path: &Path, depth: &[DepthTick]) -> Result<(), TickStor
 
     let columns: Vec<ArrayRef> = vec![
         strings(kinds),
-        std::sync::Arc::new(StringArray::from_iter_values(symbols)),
+        Arc::new(StringArray::from_iter_values(symbols)),
         strings(exchanges),
         ints(ts_events),
         opt_ints(ts_inits),
@@ -481,7 +761,7 @@ pub fn write_depth_file(path: &Path, depth: &[DepthTick]) -> Result<(), TickStor
         null_strings(),
         opt_owned(depth_jsons),
     ];
-    let schema = std::sync::Arc::new(tick_schema());
+    let schema = Arc::new(tick_schema());
     let batch = RecordBatch::try_new(schema.clone(), columns)?;
     let mut writer = ArrowWriter::try_new(File::create(path)?, schema, None)?;
     writer.write(&batch)?;
@@ -489,10 +769,6 @@ pub fn write_depth_file(path: &Path, depth: &[DepthTick]) -> Result<(), TickStor
     Ok(())
 }
 
-/// The stored spelling of an exchange (`NSE`/`BSE`/`NFO`/`MCX`/`CDS`), via `Display`.
-///
-/// `tantra_core::Exchange` has five variants, so a `&'static str` per
-/// variant avoids an allocation in the hot write path.
 fn exchange_str(exchange: Exchange) -> &'static str {
     match exchange {
         Exchange::Nse => "NSE",
@@ -503,8 +779,6 @@ fn exchange_str(exchange: Exchange) -> &'static str {
     }
 }
 
-/// The stored spelling of an aggressor side: its serde name, so the column and the wire agree
-/// and a new variant stored by a later build is still readable text.
 fn aggressor_name(side: AggressorSide) -> String {
     serde_json::to_value(side)
         .ok()
@@ -512,8 +786,6 @@ fn aggressor_name(side: AggressorSide) -> String {
         .unwrap_or_else(|| "no_aggressor".to_string())
 }
 
-/// Parses the stored aggressor spelling through the wire type, so a name this build does not
-/// know is `None` rather than silently coerced.
 fn parse_aggressor(value: &str) -> Option<AggressorSide> {
     serde_json::from_value(serde_json::Value::String(value.to_string())).ok()
 }
@@ -535,6 +807,25 @@ fn read_file(
         append_batch(&batch?, &name, quotes, trades, depth)?;
     }
     Ok(())
+}
+
+fn decode_tick_bytes(raw: Vec<u8>, name: &str) -> Result<DecodedTickPartition, TickStoreError> {
+    let builder = parquet_builder_from_bytes(raw)?;
+    let reader = builder.build()?;
+    let mut quotes = Vec::new();
+    let mut trades = Vec::new();
+    let mut depth = Vec::new();
+    for batch in reader {
+        append_batch(&batch?, name, &mut quotes, &mut trades, &mut depth)?;
+    }
+    quotes.sort_by_key(QuoteTick::ts_event);
+    trades.sort_by_key(TradeTick::ts_event);
+    depth.sort_by_key(|d| d.ts_event);
+    Ok(DecodedTickPartition {
+        quotes,
+        trades,
+        depth,
+    })
 }
 
 fn append_batch(
@@ -608,9 +899,6 @@ fn append_batch(
     let aggressors = utf8("aggressor")?;
     let trade_ids = utf8("trade_id")?;
 
-    // The `depth_json` column only exists in files written by [`write_depth_file`]; older
-    // quote/trade-only files lack it, so its absence is tolerated (a `depth` row in such a
-    // file is an error, caught per-row below).
     let depth_jsons = match batch.schema().index_of("depth_json") {
         Ok(_) => Some(utf8("depth_json")?),
         Err(_) => None,
@@ -649,8 +937,6 @@ fn append_batch(
         let wire_event = serde_json::to_value(ts_event).expect("a timestamp serializes");
         let wire_init = serde_json::to_value(ts_init).expect("a timestamp serializes");
         match kinds.value(row) {
-            // Through the wire type, like the NDJSON loader, so its invariants are checked once
-            // in `honba-messages` and a bad row is an error, never a panic.
             "quote" => {
                 let value = serde_json::json!({
                     "instrument_id": wire_instrument,
