@@ -372,9 +372,10 @@ impl PricingModel for BlackScholesModel {
 /// Safeguarded Newton-Raphson implied-volatility solver (internal `f64`).
 ///
 /// Newton steps on vega, falling back to bisection whenever a step leaves the
-/// current `[lo, hi]` bracket or vega vanishes. Converges on `|price − target|
-/// < 1e-10` within 100 iterations; targets outside the price range over
-/// `σ ∈ [1e-4, 5]` yield [`PricingError::NotConverged`].
+/// current `[lo, hi]` bracket or vega vanishes. Converges on relative price
+/// error `|price - target| <= 1e-11 * target + 1e-15` (or bracket width
+/// `hi - lo <= 1e-12`) within 100 iterations; targets outside the achievable
+/// range over `σ ∈ [1e-4, 5]` yield [`PricingError::NotConverged`].
 fn solve_iv(
     target: f64,
     price: impl Fn(f64) -> f64,
@@ -385,10 +386,11 @@ fn solve_iv(
     if target < price(lo) || target > price(hi) {
         return Err(PricingError::NotConverged);
     }
+    let tol = 1e-11 * target + 1e-15;
     let mut x = 0.3;
     for _ in 0..100 {
         let diff = price(x) - target;
-        if diff.abs() < 1e-10 {
+        if diff.abs() <= tol || (hi - lo) <= 1e-12 {
             return Ok(x);
         }
         if diff < 0.0 {
@@ -397,7 +399,7 @@ fn solve_iv(
             hi = x;
         }
         let v = vega(x);
-        let step = if v > 1e-12 { x - diff / v } else { f64::NAN };
+        let step = if v > 1e-14 { x - diff / v } else { f64::NAN };
         x = if step > lo && step < hi {
             step
         } else {

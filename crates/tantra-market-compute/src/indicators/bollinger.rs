@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 
 use rust_decimal::{Decimal, MathematicalOps};
 
-use crate::indicators::indicator::Indicator;
+use crate::indicators::indicator::{Indicator, ParamError};
 
 /// The three bands produced by [`BollingerBands`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,21 +47,30 @@ pub struct BollingerBands {
 }
 
 impl BollingerBands {
+    /// Fallible constructor returning [`ParamError`] if `period == 0` or `k < 0`.
+    pub fn try_new(period: usize, k: Decimal) -> Result<Self, ParamError> {
+        if period == 0 {
+            return Err(ParamError("Bollinger period must be positive"));
+        }
+        if k < Decimal::ZERO {
+            return Err(ParamError("Bollinger k must be non-negative"));
+        }
+        Ok(Self {
+            period,
+            k,
+            buf: VecDeque::with_capacity(period),
+            sum: Decimal::ZERO,
+            last: None,
+        })
+    }
+
     /// Creates Bollinger Bands.
     ///
     /// # Panics
     ///
     /// Panics if `period` is zero or `k` is negative.
     pub fn new(period: usize, k: Decimal) -> Self {
-        assert!(period > 0, "Bollinger period must be positive");
-        assert!(k >= Decimal::ZERO, "Bollinger k must be non-negative");
-        Self {
-            period,
-            k,
-            buf: VecDeque::with_capacity(period),
-            sum: Decimal::ZERO,
-            last: None,
-        }
+        Self::try_new(period, k).expect("invalid BollingerBands parameters")
     }
 
     /// Returns the configured period.

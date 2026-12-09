@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 
-use crate::indicators::indicator::Indicator;
+use crate::indicators::indicator::{Indicator, ParamError};
 
 /// Most samples reserved up front by [`Sma::new`].
 const MAX_PREALLOC: usize = 4096;
@@ -33,21 +33,26 @@ pub struct Sma {
 }
 
 impl Sma {
+    /// Fallible constructor returning [`ParamError`] if `period == 0`.
+    pub fn try_new(period: usize) -> Result<Self, ParamError> {
+        if period == 0 {
+            return Err(ParamError("SMA period must be positive"));
+        }
+        Ok(Self {
+            period,
+            buf: VecDeque::with_capacity(period.min(MAX_PREALLOC)),
+            sum: Decimal::ZERO,
+            last: None,
+        })
+    }
+
     /// Creates an SMA over `period` samples.
     ///
     /// # Panics
     ///
     /// Panics if `period` is zero.
     pub fn new(period: usize) -> Self {
-        assert!(period > 0, "SMA period must be positive");
-        Self {
-            period,
-            // Capped so an absurd period cannot abort on allocation; the
-            // buffer grows on demand beyond this.
-            buf: VecDeque::with_capacity(period.min(MAX_PREALLOC)),
-            sum: Decimal::ZERO,
-            last: None,
-        }
+        Self::try_new(period).expect("SMA period must be positive")
     }
 
     /// Returns the configured period.

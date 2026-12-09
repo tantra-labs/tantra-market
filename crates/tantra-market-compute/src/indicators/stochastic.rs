@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use rust_decimal::Decimal;
 use tantra_core::Bar;
 
-use crate::indicators::indicator::Indicator;
+use crate::indicators::indicator::{Indicator, ParamError};
 
 /// The value produced by [`Stochastic`], computed in `Decimal`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,15 +69,15 @@ pub struct Stochastic {
 }
 
 impl Stochastic {
-    /// Creates a stochastic oscillator over `period` bars with a `d_period` SMA.
-    ///
-    /// # Panics
-    ///
-    /// Panics if either period is zero.
-    pub fn new(period: usize, d_period: usize) -> Self {
-        assert!(period > 0, "Stochastic period must be positive");
-        assert!(d_period > 0, "Stochastic d_period must be positive");
-        Self {
+    /// Fallible constructor returning [`ParamError`] if either period is zero.
+    pub fn try_new(period: usize, d_period: usize) -> Result<Self, ParamError> {
+        if period == 0 {
+            return Err(ParamError("Stochastic period must be positive"));
+        }
+        if d_period == 0 {
+            return Err(ParamError("Stochastic d_period must be positive"));
+        }
+        Ok(Self {
             period,
             d_period,
             index: 0,
@@ -86,7 +86,16 @@ impl Stochastic {
             ks: VecDeque::new(),
             k_sum: Decimal::ZERO,
             last: None,
-        }
+        })
+    }
+
+    /// Creates a stochastic oscillator over `period` bars with a `d_period` SMA.
+    ///
+    /// # Panics
+    ///
+    /// Panics if either period is zero.
+    pub fn new(period: usize, d_period: usize) -> Self {
+        Self::try_new(period, d_period).expect("invalid Stochastic parameters")
     }
 
     /// Returns the primary `%K` lookback.

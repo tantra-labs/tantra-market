@@ -3,7 +3,7 @@
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 
-use crate::indicators::indicator::Indicator;
+use crate::indicators::indicator::{Indicator, ParamError};
 use crate::indicators::sma::Sma;
 
 /// An exponential moving average, computed in `Decimal`.
@@ -46,13 +46,32 @@ pub enum EmaSeed {
 }
 
 impl Ema {
+    /// Fallible constructor returning [`ParamError`] if `period == 0`.
+    pub fn try_new(period: usize) -> Result<Self, ParamError> {
+        Self::try_with_seed(period, EmaSeed::First)
+    }
+
+    /// Fallible constructor with explicit seed mode.
+    pub fn try_with_seed(period: usize, seed: EmaSeed) -> Result<Self, ParamError> {
+        if period == 0 {
+            return Err(ParamError("EMA period must be positive"));
+        }
+        Ok(Self {
+            period,
+            alpha: Decimal::TWO / (Decimal::from(period) + Decimal::ONE),
+            seed: Sma::try_new(period)?,
+            seed_mode: seed,
+            prev: None,
+        })
+    }
+
     /// Creates an EMA over `period` samples, first-value seeded.
     ///
     /// # Panics
     ///
     /// Panics if `period` is zero.
     pub fn new(period: usize) -> Self {
-        Self::with_seed(period, EmaSeed::First)
+        Self::try_new(period).expect("EMA period must be positive")
     }
 
     /// Creates an EMA over `period` samples with an explicit seed mode.
@@ -61,14 +80,7 @@ impl Ema {
     ///
     /// Panics if `period` is zero.
     pub fn with_seed(period: usize, seed: EmaSeed) -> Self {
-        assert!(period > 0, "EMA period must be positive");
-        Self {
-            period,
-            alpha: Decimal::TWO / (Decimal::from(period) + Decimal::ONE),
-            seed: Sma::new(period),
-            seed_mode: seed,
-            prev: None,
-        }
+        Self::try_with_seed(period, seed).expect("EMA period must be positive")
     }
 
     /// Returns the configured period.

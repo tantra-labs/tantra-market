@@ -12,7 +12,7 @@
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 
-use crate::indicators::indicator::Indicator;
+use crate::indicators::indicator::{Indicator, ParamError};
 
 /// Most seed samples reserved up front by [`Rma::new`].
 const MAX_PREALLOC: usize = 4096;
@@ -27,19 +27,26 @@ pub struct Rma {
 }
 
 impl Rma {
+    /// Fallible constructor returning [`ParamError`] if `period == 0`.
+    pub fn try_new(period: usize) -> Result<Self, ParamError> {
+        if period == 0 {
+            return Err(ParamError("RMA period must be positive"));
+        }
+        Ok(Self {
+            period,
+            seed: Vec::with_capacity(period.min(MAX_PREALLOC)),
+            sum: Decimal::ZERO,
+            rma: None,
+        })
+    }
+
     /// Creates a new RMA with the given period.
     ///
     /// # Panics
     ///
     /// Panics if `period` is zero.
     pub fn new(period: usize) -> Self {
-        assert!(period > 0, "RMA period must be positive");
-        Self {
-            period,
-            seed: Vec::with_capacity(period.min(MAX_PREALLOC)),
-            sum: Decimal::ZERO,
-            rma: None,
-        }
+        Self::try_new(period).expect("RMA period must be positive")
     }
 
     /// Returns the configured period.

@@ -72,10 +72,73 @@ fn htf_bar_only_when_complete() {
     assert_eq!(htf.close, Price::try_new(Decimal::from(107)).unwrap());
     assert_eq!(htf.volume, Quantity::try_new(Decimal::from(4500)).unwrap());
 
-    // Close timestamp of HTF bar must be the session close (15:30:00)
-    let expected_close_dt =
-        NaiveDateTime::new(date, NaiveTime::from_hms_opt(15, 30, 0).unwrap()).and_utc();
-    assert_eq!(htf.timestamp, expected_close_dt);
+    // Open-time convention (gap 0022): timestamp must equal the session open (09:15:00)
+    // so [timestamp, timestamp + interval) covers every constituent lower-timeframe bar.
+    let expected_open_dt =
+        NaiveDateTime::new(date, NaiveTime::from_hms_opt(9, 15, 0).unwrap()).and_utc();
+    assert_eq!(htf.timestamp, expected_open_dt);
+}
+
+#[test]
+fn m15_and_h1_bars_use_bucket_open_timestamp_covering_all_source_bars() {
+    let date = NaiveDate::from_ymd_opt(2026, 5, 10).unwrap();
+
+    // M15 bucket: 09:15..09:30 -> emitted timestamp must be 09:15:00.
+    let mut m15_agg = SessionBarAggregator::new(
+        NseCalendar::from_holidays([]),
+        BarSpecification::new(15, BarAggregation::Minute),
+    )
+    .expect("m15");
+    let mut emitted_m15 = Vec::new();
+    let m15_source_times: Vec<_> = (15..30)
+        .map(|m| NaiveDateTime::new(date, NaiveTime::from_hms_opt(9, m, 0).unwrap()))
+        .collect();
+    for (idx, dt) in m15_source_times.iter().enumerate() {
+        let px = 100.0 + idx as f64;
+        if let Some(bar) =
+            m15_agg.process(&bar_at("RELIANCE", *dt, px, px + 1.0, px - 1.0, px, 10.0))
+        {
+            emitted_m15.push(bar);
+        }
+    }
+    assert_eq!(emitted_m15.len(), 1);
+    let m15_bar = &emitted_m15[0];
+    let expected_m15_open =
+        NaiveDateTime::new(date, NaiveTime::from_hms_opt(9, 15, 0).unwrap()).and_utc();
+    assert_eq!(m15_bar.timestamp, expected_m15_open);
+    let m15_end = m15_bar.timestamp + chrono::Duration::minutes(15);
+    for src_dt in &m15_source_times {
+        let src_utc = src_dt.and_utc();
+        assert!(src_utc >= m15_bar.timestamp && src_utc < m15_end);
+    }
+
+    // H1 bucket: 09:15..10:15 -> emitted timestamp must be 09:15:00.
+    let mut h1_agg = SessionBarAggregator::new(
+        NseCalendar::from_holidays([]),
+        BarSpecification::new(1, BarAggregation::Hour),
+    )
+    .expect("h1");
+    let mut h1_source_times = Vec::new();
+    for offset_min in 0..60 {
+        let dt = NaiveDateTime::new(date, NaiveTime::from_hms_opt(9, 15, 0).unwrap())
+            + chrono::Duration::minutes(offset_min);
+        h1_source_times.push(dt);
+    }
+    let mut emitted_h1 = Vec::new();
+    for dt in &h1_source_times {
+        if let Some(bar) = h1_agg.process(&bar_at("RELIANCE", *dt, 200.0, 205.0, 195.0, 202.0, 5.0))
+        {
+            emitted_h1.push(bar);
+        }
+    }
+    assert_eq!(emitted_h1.len(), 1);
+    let h1_bar = &emitted_h1[0];
+    assert_eq!(h1_bar.timestamp, expected_m15_open);
+    let h1_end = h1_bar.timestamp + chrono::Duration::hours(1);
+    for src_dt in &h1_source_times {
+        let src_utc = src_dt.and_utc();
+        assert!(src_utc >= h1_bar.timestamp && src_utc < h1_end);
+    }
 }
 
 #[test]

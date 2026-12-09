@@ -3,7 +3,7 @@
 use rust_decimal::Decimal;
 
 use crate::indicators::ema::{Ema, EmaSeed};
-use crate::indicators::indicator::Indicator;
+use crate::indicators::indicator::{Indicator, ParamError};
 
 /// The three series produced by [`Macd`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,13 +46,39 @@ pub struct Macd {
 }
 
 impl Macd {
+    /// Fallible constructor returning [`ParamError`] if any period is zero or `fast >= slow`.
+    pub fn try_new(fast: usize, slow: usize, signal: usize) -> Result<Self, ParamError> {
+        Self::try_with_seed(fast, slow, signal, EmaSeed::First)
+    }
+
+    /// Fallible constructor with explicit seed mode.
+    pub fn try_with_seed(
+        fast: usize,
+        slow: usize,
+        signal: usize,
+        seed: EmaSeed,
+    ) -> Result<Self, ParamError> {
+        if fast == 0 || slow == 0 || signal == 0 {
+            return Err(ParamError("MACD periods must be positive"));
+        }
+        if fast >= slow {
+            return Err(ParamError("MACD fast period must be less than slow period"));
+        }
+        Ok(Self {
+            fast: Ema::try_with_seed(fast, seed)?,
+            slow: Ema::try_with_seed(slow, seed)?,
+            signal: Ema::try_with_seed(signal, seed)?,
+            last: None,
+        })
+    }
+
     /// Creates a MACD with the given fast, slow, and signal periods.
     ///
     /// # Panics
     ///
     /// Panics if `fast >= slow` or if any period is zero.
     pub fn new(fast: usize, slow: usize, signal: usize) -> Self {
-        Self::with_seed(fast, slow, signal, EmaSeed::First)
+        Self::try_new(fast, slow, signal).expect("invalid MACD parameters")
     }
 
     /// Creates a MACD whose three EMAs use the given seed mode.
@@ -61,20 +87,7 @@ impl Macd {
     ///
     /// Panics if `fast >= slow` or if any period is zero.
     pub fn with_seed(fast: usize, slow: usize, signal: usize, seed: EmaSeed) -> Self {
-        assert!(
-            fast > 0 && slow > 0 && signal > 0,
-            "MACD periods must be positive"
-        );
-        assert!(
-            fast < slow,
-            "MACD fast period must be less than slow period"
-        );
-        Self {
-            fast: Ema::with_seed(fast, seed),
-            slow: Ema::with_seed(slow, seed),
-            signal: Ema::with_seed(signal, seed),
-            last: None,
-        }
+        Self::try_with_seed(fast, slow, signal, seed).expect("invalid MACD parameters")
     }
 
     /// Returns the fast EMA period.
@@ -98,9 +111,6 @@ impl Indicator for Macd {
     type Output = MacdValue;
 
     fn update(&mut self, input: Decimal) -> Option<MacdValue> {
-        // Both EMAs must see every input, regardless of whether the other
-        // has primed yet. Combining them with `?` inside one expression
-        // would short-circuit and starve the slow EMA during fast's warmup.
         let fast = self.fast.update(input);
         let slow = self.slow.update(input);
         let macd = fast? - slow?;

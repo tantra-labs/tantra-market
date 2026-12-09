@@ -19,7 +19,7 @@ use rust_decimal::Decimal;
 use tantra_core::Bar;
 
 use crate::indicators::atr::Atr;
-use crate::indicators::indicator::Indicator;
+use crate::indicators::indicator::{Indicator, ParamError};
 
 /// Supertrend indicator, computed in `Decimal` with O(1) state.
 ///
@@ -39,27 +39,33 @@ pub struct Supertrend {
 }
 
 impl Supertrend {
+    /// Fallible constructor returning [`ParamError`] if `period == 0` or `multiplier < 0`.
+    pub fn try_new(period: usize, multiplier: Decimal) -> Result<Self, ParamError> {
+        if period == 0 {
+            return Err(ParamError("Supertrend period must be positive"));
+        }
+        if multiplier < Decimal::ZERO {
+            return Err(ParamError("Supertrend multiplier must be non-negative"));
+        }
+        Ok(Self {
+            period,
+            multiplier,
+            atr: Atr::try_new(period)?,
+            prev_close: None,
+            prev_upper: None,
+            prev_lower: None,
+            in_uptrend: true,
+            last: None,
+        })
+    }
+
     /// Creates a new Supertrend with the given period and multiplier.
     ///
     /// # Panics
     ///
     /// Panics if `period` is zero or `multiplier` is negative.
     pub fn new(period: usize, multiplier: Decimal) -> Self {
-        assert!(period > 0, "Supertrend period must be positive");
-        assert!(
-            multiplier >= Decimal::ZERO,
-            "Supertrend multiplier must be non-negative"
-        );
-        Self {
-            period,
-            multiplier,
-            atr: Atr::new(period),
-            prev_close: None,
-            prev_upper: None,
-            prev_lower: None,
-            in_uptrend: true,
-            last: None,
-        }
+        Self::try_new(period, multiplier).expect("invalid Supertrend parameters")
     }
 
     /// Returns the configured period.

@@ -5,7 +5,8 @@ use tantra_core::{
     InstrumentKind, Money, OrderSide, PortError, Price, Quantity,
 };
 use tantra_market_compute::finance::{
-    BrokerageRule, IndiaFeeSchedule, RoundTripLeg, ZeroFeeSchedule, estimate_structure_round_trip,
+    BrokerageRule, CommodityClass, IndiaFeeSchedule, RoundTripLeg, ZeroFeeSchedule,
+    estimate_structure_round_trip,
 };
 
 fn req(
@@ -174,8 +175,63 @@ fn futures_sell_golden() {
 
 // MCX / CDS contract notes (gap 0018). Rates: CTT 0.01% sell (non-agri futures, gap 0019) and
 // 0.05% sell on option premium; no STT/CTT on CDS; stamp 0.002% / 0.003% buy (MCX futures /
-// options), 0.0001% buy (CDS); SEBI ₹10/crore; MCX 0.0021% / 0.0418%, CDS 0.00035% turnover.
-// GST is 18% of brokerage + exchange + SEBI.
+// options), 0.0001% buy (CDS); SEBI ₹10/crore (₹1/crore for agri); MCX 0.0021% / 0.0418%
+// (0.00175% agri futures), CDS 0.00035% turnover. GST is 18% of brokerage + exchange + SEBI.
+
+#[test]
+fn mcx_agri_futures_sell_and_buy_golden() {
+    // Cotton / Mentha oil agri future, 1 lot notional ₹6,00,000.
+    // CTT: ₹0 (exempt on notified agri), MCX agri: 0.00175% = ₹10.50, SEBI: ₹1/crore = ₹0.06.
+    // Brokerage: ₹20, GST: 18% * (20 + 10.50 + 0.06) = 5.5008 -> 5.50.
+    let s = IndiaFeeSchedule::default();
+    let sell = req(
+        Exchange::Mcx,
+        InstrumentKind::Future,
+        OrderSide::Sell,
+        dec!(6000),
+        100,
+        FeeProduct::Carryforward,
+    );
+    let b_sell = s
+        .estimate_order_fees_with_class(&sell, CommodityClass::Agri)
+        .unwrap();
+    check(
+        &b_sell,
+        [
+            dec!(20),
+            dec!(0),
+            dec!(10.50),
+            dec!(0.06),
+            dec!(0),
+            dec!(5.50),
+        ],
+        dec!(36.06),
+    );
+
+    let buy = req(
+        Exchange::Mcx,
+        InstrumentKind::Future,
+        OrderSide::Buy,
+        dec!(6000),
+        100,
+        FeeProduct::Carryforward,
+    );
+    let b_buy = s
+        .estimate_order_fees_with_class(&buy, CommodityClass::Agri)
+        .unwrap();
+    check(
+        &b_buy,
+        [
+            dec!(20),
+            dec!(0),
+            dec!(10.50),
+            dec!(0.06),
+            dec!(12),
+            dec!(5.50),
+        ],
+        dec!(48.06),
+    );
+}
 
 #[test]
 fn mcx_futures_sell_golden() {

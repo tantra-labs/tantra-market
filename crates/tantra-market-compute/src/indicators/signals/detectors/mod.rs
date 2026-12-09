@@ -30,6 +30,7 @@ pub fn instances(params: &Params) -> Vec<Box<dyn Detector>> {
             multiple: params.rel_volume,
         }),
         Box::new(price_action::Candlestick),
+        Box::new(price_action::MultiBarCandlestick),
         Box::new(price_action::BreakOfStructure {
             window: params.breakout_window,
         }),

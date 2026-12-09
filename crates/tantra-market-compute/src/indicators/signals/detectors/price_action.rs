@@ -70,6 +70,150 @@ impl Detector for Candlestick {
     }
 }
 
+/// Multi-bar candlestick patterns (Plan 0002 Phase C): `morning_star`, `evening_star`,
+/// `bullish_harami`, `bearish_harami`, `piercing_line`, `dark_cloud_cover`,
+/// `three_white_soldiers`, `three_black_crows`, `inside_bar`, `outside_bar`.
+pub struct MultiBarCandlestick;
+
+impl Detector for MultiBarCandlestick {
+    fn name(&self) -> &'static str {
+        "multibar_candlestick"
+    }
+
+    fn detect(&self, series: &Series) -> Vec<Firing> {
+        let mut out = Vec::new();
+        for i in 1..series.len() {
+            let (po, ph, pl, pc) = (
+                series.open[i - 1],
+                series.high[i - 1],
+                series.low[i - 1],
+                series.close[i - 1],
+            );
+            let (o, h, l, c) = (
+                series.open[i],
+                series.high[i],
+                series.low[i],
+                series.close[i],
+            );
+            let prev_body = (pc - po).abs();
+            let cur_body = (c - o).abs();
+
+            // Bullish / Bearish Harami
+            if pc < po && c > o && o >= pc && c <= po && cur_body < prev_body {
+                out.push(Firing {
+                    code: "bullish_harami",
+                    bar: i,
+                    detail: format!("Bullish harami on bar {i}"),
+                    evidence: vec![("body", cur_body)],
+                });
+            } else if pc > po && c < o && o <= pc && c >= po && cur_body < prev_body {
+                out.push(Firing {
+                    code: "bearish_harami",
+                    bar: i,
+                    detail: format!("Bearish harami on bar {i}"),
+                    evidence: vec![("body", cur_body)],
+                });
+            }
+
+            // Piercing line / Dark cloud cover
+            let prev_mid = 0.5 * (po + pc);
+            if pc < po && c > o && o < pc && c > prev_mid && c < po {
+                out.push(Firing {
+                    code: "piercing_line",
+                    bar: i,
+                    detail: format!("Piercing line on bar {i}"),
+                    evidence: vec![("close", c)],
+                });
+            } else if pc > po && c < o && o > pc && c < prev_mid && c > po {
+                out.push(Firing {
+                    code: "dark_cloud_cover",
+                    bar: i,
+                    detail: format!("Dark cloud cover on bar {i}"),
+                    evidence: vec![("close", c)],
+                });
+            }
+
+            // Inside / Outside bar
+            if h < ph && l > pl {
+                out.push(Firing {
+                    code: "inside_bar",
+                    bar: i,
+                    detail: format!("Inside bar on bar {i}"),
+                    evidence: vec![("range", h - l)],
+                });
+            } else if h > ph && l < pl {
+                out.push(Firing {
+                    code: "outside_bar",
+                    bar: i,
+                    detail: format!("Outside bar on bar {i}"),
+                    evidence: vec![("range", h - l)],
+                });
+            }
+
+            if i >= 2 {
+                let (o0, c0) = (series.open[i - 2], series.close[i - 2]);
+                let b0 = (c0 - o0).abs();
+                let b1 = prev_body;
+                let b2 = cur_body;
+                let mid0 = 0.5 * (o0 + c0);
+
+                // Morning / Evening Star
+                if c0 < o0 && b1 < 0.5 * b0 && c > o && b2 > b1 && c > mid0 {
+                    out.push(Firing {
+                        code: "morning_star",
+                        bar: i,
+                        detail: format!("Morning star on bar {i}"),
+                        evidence: vec![("close", c)],
+                    });
+                } else if c0 > o0 && b1 < 0.5 * b0 && c < o && b2 > b1 && c < mid0 {
+                    out.push(Firing {
+                        code: "evening_star",
+                        bar: i,
+                        detail: format!("Evening star on bar {i}"),
+                        evidence: vec![("close", c)],
+                    });
+                }
+
+                // Three White Soldiers / Three Black Crows
+                if c0 > o0
+                    && pc > po
+                    && c > o
+                    && pc > c0
+                    && c > pc
+                    && po >= o0
+                    && po <= c0
+                    && o >= po
+                    && o <= pc
+                {
+                    out.push(Firing {
+                        code: "three_white_soldiers",
+                        bar: i,
+                        detail: format!("Three white soldiers on bar {i}"),
+                        evidence: vec![("close", c)],
+                    });
+                } else if c0 < o0
+                    && pc < po
+                    && c < o
+                    && pc < c0
+                    && c < pc
+                    && po <= o0
+                    && po >= c0
+                    && o <= po
+                    && o >= pc
+                {
+                    out.push(Firing {
+                        code: "three_black_crows",
+                        bar: i,
+                        detail: format!("Three black crows on bar {i}"),
+                        evidence: vec![("close", c)],
+                    });
+                }
+            }
+        }
+        out
+    }
+}
+
 /// Break of structure: the close clears the highest high (or lowest low) of the prior
 /// `window` bars. Fires `break_of_structure_up` / `break_of_structure_down`.
 pub struct BreakOfStructure {

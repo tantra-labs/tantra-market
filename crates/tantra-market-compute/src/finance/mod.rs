@@ -73,7 +73,7 @@ pub use universes::{StaticUniverse, Universe, UniverseSource};
 #[cfg(feature = "india")]
 pub use india::calendar::nse::NseCalendar;
 #[cfg(feature = "india")]
-pub use india::costs::fee_schedule::{BrokerageRule, IndiaFeeSchedule};
+pub use india::costs::fee_schedule::{BrokerageRule, CommodityClass, IndiaFeeSchedule};
 #[cfg(feature = "india")]
 pub use india::costs::model::{CostBreakdown, CostModel, Segment};
 #[cfg(feature = "india")]

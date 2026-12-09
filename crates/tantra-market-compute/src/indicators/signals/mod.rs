@@ -42,7 +42,9 @@ pub mod catalog;
 pub mod detector;
 pub mod detectors;
 pub mod engine;
+pub mod patterns;
 pub mod series;
 
 pub use catalog::Params;
 pub use engine::{Reason, Signal, SignalDirection, UnixNanos, compute, signals_for_horizon};
+pub use patterns::{PatternAnalyzer, PatternParams, SwingPivot};

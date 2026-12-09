@@ -3,7 +3,7 @@
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 
-use crate::indicators::indicator::Indicator;
+use crate::indicators::indicator::{Indicator, ParamError};
 
 /// Wilder's Relative Strength Index, computed in `Decimal`.
 ///
@@ -36,14 +36,12 @@ pub struct Rsi {
 }
 
 impl Rsi {
-    /// Creates an RSI over `period` price changes.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `period` is zero.
-    pub fn new(period: usize) -> Self {
-        assert!(period > 0, "RSI period must be positive");
-        Self {
+    /// Fallible constructor returning [`ParamError`] if `period == 0`.
+    pub fn try_new(period: usize) -> Result<Self, ParamError> {
+        if period == 0 {
+            return Err(ParamError("RSI period must be positive"));
+        }
+        Ok(Self {
             period,
             prev_price: None,
             seed_gains: Vec::with_capacity(period),
@@ -51,7 +49,16 @@ impl Rsi {
             avg_gain: None,
             avg_loss: None,
             last: None,
-        }
+        })
+    }
+
+    /// Creates an RSI over `period` price changes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `period` is zero.
+    pub fn new(period: usize) -> Self {
+        Self::try_new(period).expect("RSI period must be positive")
     }
 
     /// Returns the configured period.

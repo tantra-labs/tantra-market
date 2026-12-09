@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 
 use rust_decimal::Decimal;
 
-use crate::indicators::indicator::Indicator;
+use crate::indicators::indicator::{Indicator, ParamError};
 
 /// Linearly weighted moving average, computed in `Decimal`.
 ///
@@ -19,19 +19,26 @@ pub struct Wma {
 }
 
 impl Wma {
+    /// Fallible constructor returning [`ParamError`] if `period == 0`.
+    pub fn try_new(period: usize) -> Result<Self, ParamError> {
+        if period == 0 {
+            return Err(ParamError("WMA period must be positive"));
+        }
+        Ok(Self {
+            period,
+            window: VecDeque::with_capacity(period),
+            den: Decimal::from(period * (period + 1) / 2),
+            last: None,
+        })
+    }
+
     /// Creates a WMA over `period` samples.
     ///
     /// # Panics
     ///
     /// Panics if `period` is zero.
     pub fn new(period: usize) -> Self {
-        assert!(period > 0, "WMA period must be positive");
-        Self {
-            period,
-            window: VecDeque::with_capacity(period),
-            den: Decimal::from(period * (period + 1) / 2),
-            last: None,
-        }
+        Self::try_new(period).expect("WMA period must be positive")
     }
 
     /// Returns the configured period.

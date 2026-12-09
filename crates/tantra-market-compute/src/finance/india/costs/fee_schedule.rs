@@ -15,6 +15,23 @@ use super::statutory::{
     mcx_stamp_futures_buy_rate, mcx_stamp_options_buy_rate, sebi_turnover_fee_rate,
 };
 
+/// Commodity classification for MCX contracts (gap 0019).
+///
+/// Until `tantra_core::FeeEstimateRequest` carries `commodity_class`, callers
+/// with contract metadata can invoke [`IndiaFeeSchedule::estimate_order_fees_with_class`];
+/// the default [`FeeSchedulePort::estimate_order_fees`] uses [`CommodityClass::NonAgri`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommodityClass {
+    /// Notified agricultural commodity derivatives on MCX: exempt from CTT (`0%`),
+    /// SEBI turnover fee `₹1/crore` (`1e-7`), and MCX agri futures exchange rate
+    /// `0.00175%` (`₹1.75/lakh`, MCX/F&A/631/2024 agri slab).
+    Agri,
+    /// Non-agricultural commodities (bullion, energy, base metals; conservative default).
+    #[default]
+    NonAgri,
+}
+
 /// Brokerage rule for one product class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -106,6 +123,111 @@ impl IndiaFeeSchedule {
             options_brokerage: options,
         }
     }
+
+    /// Estimates statutory and brokerage fees for an order with an explicit [`CommodityClass`].
+    ///
+    /// On [`Exchange::Mcx`] with [`CommodityClass::Agri`]:
+    /// - CTT is `0%` (exempt under Finance Act 2013 Chapter VII for notified agri commodities);
+    /// - SEBI turnover fee is `₹1/crore` (`0.00001%`);
+    /// - MCX agri futures exchange turnover rate is `0.00175%` (`₹1.75/lakh`, MCX/F&A/631/2024).
+    pub fn estimate_order_fees_with_class(
+        &self,
+        request: &FeeEstimateRequest,
+        commodity_class: CommodityClass,
+    ) -> PortResult<FeeBreakdown> {
+        let product = resolve_product(request)?;
+        let zero = FeeBreakdown::zero(Currency::Inr);
+        let notional = request
+            .price
+            .value()
+            .checked_mul(request.quantity.value())
+            .ok_or_else(|| PortError::CalculationFailed("notional overflow".into()))?;
+        if notional <= Decimal::ZERO {
+            return Ok(zero);
+        }
+        let sell = request.side == OrderSide::Sell;
+        let is_mcx_agri = commodity_class == CommodityClass::Agri
+            && matches!(
+                product,
+                Product::Futures(Exchange::Mcx) | Product::Options(Exchange::Mcx)
+            );
+
+        let rule = match product {
+            Product::Delivery | Product::Intraday => &self.equity_brokerage,
+            Product::Futures(_) => &self.futures_brokerage,
+            Product::Options(_) => &self.options_brokerage,
+        };
+        let brokerage = rule.charge(notional);
+
+        // STT on NFO/cash, CTT on MCX (0% on agri commodities), nothing on CDS.
+        let stt_rate = match (product, sell) {
+            (Product::Delivery, _) => Decimal::new(1, 3),
+            (Product::Intraday, true) => Decimal::new(25, 5),
+            (Product::Futures(Exchange::Mcx) | Product::Options(Exchange::Mcx), _)
+                if is_mcx_agri =>
+            {
+                Decimal::ZERO
+            }
+            (Product::Futures(Exchange::Mcx), true) => mcx_ctt_futures_sell_rate(),
+            (Product::Options(Exchange::Mcx), true) => mcx_ctt_options_sell_rate(),
+            (Product::Futures(Exchange::Cds) | Product::Options(Exchange::Cds), _) => Decimal::ZERO,
+            (Product::Futures(_), true) => Decimal::new(5, 4),
+            (Product::Options(_), true) => Decimal::new(15, 4),
+            _ => Decimal::ZERO,
+        };
+        let stt = pct(notional, stt_rate)?;
+
+        let stamp_rate = match (product, sell) {
+            (_, true) => Decimal::ZERO,
+            (Product::Delivery, false) => Decimal::new(15, 5),
+            (Product::Intraday, false) => Decimal::new(3, 5),
+            (Product::Futures(Exchange::Mcx), false) => mcx_stamp_futures_buy_rate(),
+            (Product::Options(Exchange::Mcx), false) => mcx_stamp_options_buy_rate(),
+            (Product::Futures(Exchange::Cds) | Product::Options(Exchange::Cds), false) => {
+                cds_stamp_buy_rate()
+            }
+            (Product::Futures(_), false) => Decimal::new(2, 5),
+            (Product::Options(_), false) => Decimal::new(3, 5),
+        };
+        let stamp = pct(notional, stamp_rate)?;
+
+        let exchange_charges = match product {
+            Product::Futures(Exchange::Mcx) if is_mcx_agri => {
+                // MCX/F&A/631/2024 agricultural commodity futures slab: ₹1.75/lakh (0.00175%).
+                pct(notional, Decimal::new(175, 7))?
+            }
+            Product::Futures(venue) => {
+                exchange_turnover_charge(venue, SegmentProduct::Futures, notional)
+            }
+            Product::Options(venue) => {
+                exchange_turnover_charge(venue, SegmentProduct::Options, notional)
+            }
+            Product::Delivery | Product::Intraday => {
+                if request.instrument.exchange() == Exchange::Bse {
+                    pct(notional, Decimal::new(375, 7))?
+                } else {
+                    pct(notional, Decimal::new(297, 7))?
+                }
+            }
+        };
+        let sebi_rate = if is_mcx_agri {
+            // ₹1 per crore for agricultural commodity derivatives.
+            Decimal::new(1, 7)
+        } else {
+            sebi_turnover_fee_rate()
+        };
+        let sebi = pct(notional, sebi_rate)?;
+        let gst = round_inr((brokerage + exchange_charges + sebi) * Decimal::new(18, 2));
+
+        Ok(FeeBreakdown {
+            brokerage: Money::inr(brokerage),
+            stt: Money::inr(stt),
+            exchange_charges: Money::inr(exchange_charges),
+            gst: Money::inr(gst),
+            stamp_duty: Money::inr(stamp),
+            sebi_charges: Money::inr(sebi),
+        })
+    }
 }
 
 impl Default for IndiaFeeSchedule {
@@ -161,77 +283,6 @@ impl FeeSchedulePort for IndiaFeeSchedule {
     }
 
     fn estimate_order_fees(&self, request: &FeeEstimateRequest) -> PortResult<FeeBreakdown> {
-        let product = resolve_product(request)?;
-        let zero = FeeBreakdown::zero(Currency::Inr);
-        let notional = request
-            .price
-            .value()
-            .checked_mul(request.quantity.value())
-            .ok_or_else(|| PortError::CalculationFailed("notional overflow".into()))?;
-        if notional <= Decimal::ZERO {
-            return Ok(zero);
-        }
-        let sell = request.side == OrderSide::Sell;
-
-        let rule = match product {
-            Product::Delivery | Product::Intraday => &self.equity_brokerage,
-            Product::Futures(_) => &self.futures_brokerage,
-            Product::Options(_) => &self.options_brokerage,
-        };
-        let brokerage = rule.charge(notional);
-
-        // STT on NFO/cash, CTT on MCX (booked in `stt`), nothing on CDS.
-        let stt_rate = match (product, sell) {
-            (Product::Delivery, _) => Decimal::new(1, 3),
-            (Product::Intraday, true) => Decimal::new(25, 5),
-            (Product::Futures(Exchange::Mcx), true) => mcx_ctt_futures_sell_rate(),
-            (Product::Options(Exchange::Mcx), true) => mcx_ctt_options_sell_rate(),
-            (Product::Futures(Exchange::Cds) | Product::Options(Exchange::Cds), _) => Decimal::ZERO,
-            (Product::Futures(_), true) => Decimal::new(5, 4),
-            (Product::Options(_), true) => Decimal::new(15, 4),
-            _ => Decimal::ZERO,
-        };
-        let stt = pct(notional, stt_rate)?;
-
-        let stamp_rate = match (product, sell) {
-            (_, true) => Decimal::ZERO,
-            (Product::Delivery, false) => Decimal::new(15, 5),
-            (Product::Intraday, false) => Decimal::new(3, 5),
-            (Product::Futures(Exchange::Mcx), false) => mcx_stamp_futures_buy_rate(),
-            (Product::Options(Exchange::Mcx), false) => mcx_stamp_options_buy_rate(),
-            (Product::Futures(Exchange::Cds) | Product::Options(Exchange::Cds), false) => {
-                cds_stamp_buy_rate()
-            }
-            (Product::Futures(_), false) => Decimal::new(2, 5),
-            (Product::Options(_), false) => Decimal::new(3, 5),
-        };
-        let stamp = pct(notional, stamp_rate)?;
-
-        let exchange_charges = match product {
-            Product::Futures(venue) => {
-                exchange_turnover_charge(venue, SegmentProduct::Futures, notional)
-            }
-            Product::Options(venue) => {
-                exchange_turnover_charge(venue, SegmentProduct::Options, notional)
-            }
-            Product::Delivery | Product::Intraday => {
-                if request.instrument.exchange() == Exchange::Bse {
-                    pct(notional, Decimal::new(375, 7))?
-                } else {
-                    pct(notional, Decimal::new(297, 7))?
-                }
-            }
-        };
-        let sebi = pct(notional, sebi_turnover_fee_rate())?;
-        let gst = round_inr((brokerage + exchange_charges + sebi) * Decimal::new(18, 2));
-
-        Ok(FeeBreakdown {
-            brokerage: Money::inr(brokerage),
-            stt: Money::inr(stt),
-            exchange_charges: Money::inr(exchange_charges),
-            gst: Money::inr(gst),
-            stamp_duty: Money::inr(stamp),
-            sebi_charges: Money::inr(sebi),
-        })
+        self.estimate_order_fees_with_class(request, CommodityClass::NonAgri)
     }
 }

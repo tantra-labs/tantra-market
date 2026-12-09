@@ -4,7 +4,7 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use tantra_core::Bar;
 
-use crate::indicators::indicator::Indicator;
+use crate::indicators::indicator::{Indicator, ParamError};
 
 /// Wilder's Average True Range over `period` bars, computed in `Decimal`.
 ///
@@ -47,19 +47,26 @@ pub struct Atr {
 }
 
 impl Atr {
+    /// Fallible constructor returning [`ParamError`] if `period == 0`.
+    pub fn try_new(period: usize) -> Result<Self, ParamError> {
+        if period == 0 {
+            return Err(ParamError("ATR period must be positive"));
+        }
+        Ok(Self {
+            period,
+            prev_close: None,
+            seed_trs: Vec::with_capacity(period),
+            atr: None,
+        })
+    }
+
     /// Creates an ATR over `period` bars.
     ///
     /// # Panics
     ///
     /// Panics if `period` is zero.
     pub fn new(period: usize) -> Self {
-        assert!(period > 0, "ATR period must be positive");
-        Self {
-            period,
-            prev_close: None,
-            seed_trs: Vec::with_capacity(period),
-            atr: None,
-        }
+        Self::try_new(period).expect("ATR period must be positive")
     }
 
     /// Returns the configured period.

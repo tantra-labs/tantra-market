@@ -7,16 +7,17 @@
 //! - **Zero Look-ahead**: A higher-timeframe bar is **only** emitted when its session or
 //!   bucket interval has completely elapsed. While within the interval, [`SessionBarAggregator::process`]
 //!   returns `None`.
+//! - **Open-Time Convention**: Emitted [`Bar::timestamp`] is the window open time covering
+//!   `[timestamp, timestamp + interval)` per `tantra_core::Bar`.
 //! - **Session Calendar Alignment**: Bars do not bleed across session boundaries or into holidays.
 
 use std::collections::HashMap;
 
 use chrono::{DateTime, Datelike, NaiveDateTime, NaiveTime, Timelike, Utc};
+use serde::{Deserialize, Serialize};
 use tantra_core::{Bar, InstrumentId, Price, Quantity, Timeframe};
 
 use crate::finance::calendar::MarketCalendar;
-
-// Bar aggregation types (replacing deleted tantra_messages types)
 
 /// Bar aggregation granularity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -121,8 +122,6 @@ impl UnixNanos {
     }
 }
 
-use serde::{Deserialize, Serialize};
-
 /// An in-progress accumulated higher-timeframe bar.
 #[derive(Clone, Debug, PartialEq)]
 struct BarAccumulator {
@@ -131,21 +130,19 @@ struct BarAccumulator {
     low: Price,
     close: Price,
     volume: Quantity,
-    ts_open: DateTime<Utc>,
-    ts_close_boundary: DateTime<Utc>,
+    ts_open_boundary: DateTime<Utc>,
     window_id: u64,
 }
 
 impl BarAccumulator {
-    fn new(bar: &Bar, ts_close_boundary: DateTime<Utc>, window_id: u64) -> Self {
+    fn new(bar: &Bar, ts_open_boundary: DateTime<Utc>, window_id: u64) -> Self {
         Self {
             open: bar.open,
             high: bar.high,
             low: bar.low,
             close: bar.close,
             volume: bar.volume,
-            ts_open: bar.timestamp,
-            ts_close_boundary,
+            ts_open_boundary,
             window_id,
         }
     }
@@ -170,8 +167,8 @@ impl BarAccumulator {
             low: self.low,
             close: self.close,
             volume: self.volume,
-            // Close time, not the core v18 open time: tantra-market/docs/gaps/0022-aggregator-bar-timestamp-is-close-not-open.md
-            timestamp: self.ts_close_boundary,
+            // Open time covering [timestamp, timestamp + interval) per tantra_core::Bar.
+            timestamp: self.ts_open_boundary,
             interval,
         }
     }
@@ -231,7 +228,7 @@ impl<C: MarketCalendar> SessionBarAggregator<C> {
     /// is complete. Otherwise returns `None`.
     pub fn process(&mut self, bar: &Bar) -> Option<Bar> {
         let instrument = bar.instrument.clone();
-        let (window_id, ts_close_boundary, is_window_terminal) =
+        let (window_id, ts_open_boundary, is_window_terminal) =
             self.window_info(bar.timestamp, &self.input_spec)?;
 
         if let Some(mut acc) = self.accumulators.remove(&instrument) {
@@ -246,12 +243,12 @@ impl<C: MarketCalendar> SessionBarAggregator<C> {
             } else {
                 // The incoming bar is in a later window: the previous window is complete!
                 let completed = acc.to_bar(&instrument, self.target_tf);
-                let new_acc = BarAccumulator::new(bar, ts_close_boundary, window_id);
+                let new_acc = BarAccumulator::new(bar, ts_open_boundary, window_id);
                 self.accumulators.insert(instrument, new_acc);
                 Some(completed)
             }
         } else {
-            let acc = BarAccumulator::new(bar, ts_close_boundary, window_id);
+            let acc = BarAccumulator::new(bar, ts_open_boundary, window_id);
             if is_window_terminal {
                 Some(acc.to_bar(&instrument, self.target_tf))
             } else {
@@ -301,13 +298,11 @@ impl<C: MarketCalendar> SessionBarAggregator<C> {
         match self.target_spec.aggregation {
             BarAggregation::Day => {
                 let window_id = date.num_days_from_ce() as u64;
-                let close_dt = NaiveDateTime::new(date, close_time);
-                let ts_close = close_dt.and_utc();
+                let ts_open = NaiveDateTime::new(date, open_time).and_utc();
 
-                // Bar is terminal if its close time reaches or exceeds session close
                 let bar_end_secs = time.num_seconds_from_midnight() as i64 + input_duration_secs;
                 let is_terminal = bar_end_secs >= close_time.num_seconds_from_midnight() as i64;
-                Some((window_id, ts_close, is_terminal))
+                Some((window_id, ts_open, is_terminal))
             }
             BarAggregation::Hour | BarAggregation::Minute => {
                 let target_step_secs = match self.target_spec.aggregation {
@@ -326,19 +321,18 @@ impl<C: MarketCalendar> SessionBarAggregator<C> {
                 let bucket_end = (bucket_start + target_step_secs).min(session_close_secs);
 
                 let window_id = ((date.num_days_from_ce() as u64) << 32) | (bucket_index as u64);
-                let end_time = NaiveTime::from_num_seconds_from_midnight_opt(bucket_end as u32, 0)?;
-                let close_dt = NaiveDateTime::new(date, end_time);
-                let ts_close = close_dt.and_utc();
+                let start_time =
+                    NaiveTime::from_num_seconds_from_midnight_opt(bucket_start as u32, 0)?;
+                let ts_open = NaiveDateTime::new(date, start_time).and_utc();
 
                 let bar_end_secs = bar_secs + input_duration_secs;
                 let is_terminal = bar_end_secs >= bucket_end;
-                Some((window_id, ts_close, is_terminal))
+                Some((window_id, ts_open, is_terminal))
             }
             _ => {
-                // Default fallback to 1-day behavior
                 let window_id = date.num_days_from_ce() as u64;
-                let close_dt = NaiveDateTime::new(date, close_time);
-                Some((window_id, close_dt.and_utc(), false))
+                let ts_open = NaiveDateTime::new(date, open_time).and_utc();
+                Some((window_id, ts_open, false))
             }
         }
     }

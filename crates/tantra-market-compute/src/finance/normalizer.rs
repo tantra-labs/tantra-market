@@ -4,8 +4,8 @@
 //! (Zerodha instruments.csv, Upstox complete.json.gz, NSE EQUITY_L.csv) and
 //! corporate actions tracking (splits, bonuses, dividends, symbol changes).
 //!
-//! Maintains fast in-memory lookup indices for Token ↔ Symbol ↔ ISIN ↔ InstrumentId
-//! resolution with sub-microsecond lookup performance.
+//! Maintains fast in-memory lookup indices for Token <-> `(Exchange, Symbol)` <-> ISIN
+//! <-> `InstrumentId` resolution with deterministic insertion-order behavior.
 
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
@@ -15,14 +15,20 @@ use tantra_core::{Exchange, InstrumentId, Price, Quantity};
 use thiserror::Error;
 
 /// Errors from the instrument master.
-#[derive(Debug, Error)]
+#[derive(Debug, Error, PartialEq, Eq)]
 pub enum InstrumentMasterError {
     /// CSV parsing error.
     #[error("CSV parse error: {0}")]
     CsvParse(String),
+    /// Invalid instrument entry.
+    #[error("invalid instrument entry: {0}")]
+    InvalidEntry(String),
     /// Instrument not found.
     #[error("instrument not found: {0}")]
     NotFound(String),
+    /// Missing broker token for an operation that requires one.
+    #[error("missing broker token for instrument: {0}")]
+    MissingToken(String),
     /// File IO error.
     #[error("IO error: {0}")]
     Io(String),
@@ -49,17 +55,39 @@ pub struct InstrumentMasterEntry {
     pub freeze_qty: Option<Quantity>,
 }
 
+const fn exchange_rank(ex: Exchange) -> u8 {
+    match ex {
+        Exchange::Nse => 0,
+        Exchange::Bse => 1,
+        Exchange::Nfo => 2,
+        Exchange::Mcx => 3,
+        Exchange::Cds => 4,
+    }
+}
+
+fn clean_opt(value: Option<String>) -> Option<String> {
+    value.and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    })
+}
+
 /// Instrument master lookup index.
 ///
-/// Provides O(1) lookup by token, symbol, or ISIN with multi-key indexing.
+/// Keyed by `(Exchange, Symbol)` so cross-listed instruments (e.g. `NSE:RELIANCE`
+/// and `BSE:RELIANCE`) never collide, and empty tokens/ISINs are never indexed.
 #[derive(Debug, Clone)]
 pub struct InstrumentMaster {
-    /// Token → InstrumentId mapping
+    /// Token -> InstrumentId mapping
     token_index: HashMap<String, InstrumentId>,
-    /// Symbol → InstrumentId mapping
-    symbol_index: HashMap<String, InstrumentId>,
-    /// ISIN → InstrumentId mapping
-    isin_index: HashMap<String, InstrumentId>,
+    /// `(Exchange, SYMBOL)` -> InstrumentId mapping
+    symbol_index: HashMap<(Exchange, String), InstrumentId>,
+    /// ISIN -> canonical list of matching InstrumentIds (sorted deterministically by exchange rank, symbol)
+    isin_index: HashMap<String, Vec<InstrumentId>>,
     /// Full entry storage keyed by InstrumentId
     entries: HashMap<InstrumentId, InstrumentMasterEntry>,
 }
@@ -87,12 +115,76 @@ impl InstrumentMaster {
 
     /// Look up an instrument by broker token.
     pub fn by_token(&self, token: &str) -> Option<&InstrumentId> {
-        self.token_index.get(token)
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.token_index.get(trimmed)
     }
 
-    /// Look up an instrument by symbol.
+    /// Look up an instrument by broker token, returning a typed error if absent or blank.
+    pub fn try_by_token(&self, token: &str) -> Result<&InstrumentId, InstrumentMasterError> {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return Err(InstrumentMasterError::MissingToken("empty token".into()));
+        }
+        self.token_index
+            .get(trimmed)
+            .ok_or_else(|| InstrumentMasterError::NotFound(format!("token:{trimmed}")))
+    }
+
+    /// Look up an instrument by exact `(Exchange, symbol)` pair.
+    pub fn by_exchange_symbol(&self, exchange: Exchange, symbol: &str) -> Option<&InstrumentId> {
+        let norm = symbol.trim().to_ascii_uppercase();
+        self.symbol_index.get(&(exchange, norm))
+    }
+
+    /// Look up an instrument by `(Exchange, symbol)` with a typed `NotFound` error.
+    pub fn try_by_exchange_symbol(
+        &self,
+        exchange: Exchange,
+        symbol: &str,
+    ) -> Result<&InstrumentId, InstrumentMasterError> {
+        self.by_exchange_symbol(exchange, symbol).ok_or_else(|| {
+            InstrumentMasterError::NotFound(format!("{}:{symbol}", exchange.as_str()))
+        })
+    }
+
+    /// Look up a unique instrument by bare symbol across exchanges.
+    ///
+    /// Returns `None` if the symbol does not exist or is ambiguous across multiple
+    /// exchanges (use [`InstrumentMaster::by_exchange_symbol`] to disambiguate).
     pub fn by_symbol(&self, symbol: &str) -> Option<&InstrumentId> {
-        self.symbol_index.get(symbol)
+        let norm = symbol.trim().to_ascii_uppercase();
+        let mut found: Option<&InstrumentId> = None;
+        for ((_, sym), id) in &self.symbol_index {
+            if sym == &norm {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(id);
+            }
+        }
+        found
+    }
+
+    /// Look up the broker token recorded for an `(Exchange, symbol)`, returning a typed error if absent.
+    pub fn require_token(
+        &self,
+        exchange: Exchange,
+        symbol: &str,
+    ) -> Result<&str, InstrumentMasterError> {
+        let id = self.try_by_exchange_symbol(exchange, symbol)?;
+        self.entries
+            .get(id)
+            .and_then(|e| e.token.as_deref())
+            .ok_or_else(|| {
+                InstrumentMasterError::MissingToken(format!(
+                    "{}:{}",
+                    exchange.as_str(),
+                    id.symbol()
+                ))
+            })
     }
 
     /// Resolve tick size based on current instrument rules.
@@ -105,9 +197,25 @@ impl InstrumentMaster {
         self.entries.get(id).and_then(|e| e.lot_size)
     }
 
-    /// Look up an instrument by ISIN.
+    /// Look up the canonical (exchange-rank ordered) instrument by ISIN.
     pub fn by_isin(&self, isin: &str) -> Option<&InstrumentId> {
-        self.isin_index.get(isin)
+        let trimmed = isin.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.isin_index.get(trimmed).and_then(|ids| ids.first())
+    }
+
+    /// Look up all instruments registered under an ISIN, deterministically ordered.
+    pub fn all_by_isin(&self, isin: &str) -> &[InstrumentId] {
+        let trimmed = isin.trim();
+        if trimmed.is_empty() {
+            return &[];
+        }
+        self.isin_index
+            .get(trimmed)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     /// Get the full entry for an instrument.
@@ -115,11 +223,23 @@ impl InstrumentMaster {
         self.entries.get(id)
     }
 
-    /// Add an instrument to the master.
-    pub fn add(&mut self, entry: InstrumentMasterEntry) {
-        let Ok(mut id) = InstrumentId::try_new(entry.exchange, entry.symbol.clone()) else {
-            return;
-        };
+    /// Validate, normalize, and insert an instrument into the master.
+    ///
+    /// Empty or whitespace-only `token` and `isin` values are stripped to `None`
+    /// and never indexed as `""`. Replaces any existing record with the same
+    /// `(exchange, symbol)` so lookup indices stay insertion-order independent.
+    pub fn try_add(
+        &mut self,
+        mut entry: InstrumentMasterEntry,
+    ) -> Result<InstrumentId, InstrumentMasterError> {
+        entry.token = clean_opt(entry.token);
+        entry.isin = clean_opt(entry.isin);
+        entry.instrument_type = clean_opt(entry.instrument_type);
+
+        let mut id = InstrumentId::try_new(entry.exchange, &entry.symbol)
+            .map_err(|e| InstrumentMasterError::InvalidEntry(e.to_string()))?;
+        entry.symbol = id.symbol().to_string();
+
         if let Some(tok) = &entry.token {
             id = id.with_token(tok.clone());
         }
@@ -127,13 +247,45 @@ impl InstrumentMaster {
             id = id.with_isin(isin.clone());
         }
 
-        self.token_index
-            .insert(entry.token.clone().unwrap_or_default(), id.clone());
-        self.symbol_index.insert(entry.symbol.clone(), id.clone());
-        if let Some(isin) = &entry.isin {
-            self.isin_index.insert(isin.clone(), id.clone());
+        let sym_key = (entry.exchange, entry.symbol.clone());
+        if let Some(prev_id) = self.symbol_index.insert(sym_key, id.clone())
+            && prev_id != id
+            && let Some(prev_entry) = self.entries.remove(&prev_id)
+        {
+            if let Some(old_tok) = prev_entry.token {
+                self.token_index.remove(&old_tok);
+            }
+            if let Some(old_isin) = prev_entry.isin
+                && let Some(list) = self.isin_index.get_mut(&old_isin)
+            {
+                list.retain(|x| x != &prev_id);
+                if list.is_empty() {
+                    self.isin_index.remove(&old_isin);
+                }
+            }
         }
-        self.entries.insert(id, entry);
+
+        if let Some(tok) = &entry.token {
+            self.token_index.insert(tok.clone(), id.clone());
+        }
+        if let Some(isin) = &entry.isin {
+            let list = self.isin_index.entry(isin.clone()).or_default();
+            if !list.contains(&id) {
+                list.push(id.clone());
+                list.sort_by(|a, b| {
+                    exchange_rank(a.exchange())
+                        .cmp(&exchange_rank(b.exchange()))
+                        .then_with(|| a.symbol().cmp(b.symbol()))
+                });
+            }
+        }
+        self.entries.insert(id.clone(), entry);
+        Ok(id)
+    }
+
+    /// Add an instrument to the master (ignoring invalid symbols).
+    pub fn add(&mut self, entry: InstrumentMasterEntry) {
+        let _ = self.try_add(entry);
     }
 
     /// Load instruments from a Zerodha instruments.csv payload.
@@ -143,7 +295,7 @@ impl InstrumentMaster {
     /// crate stays WASM-portable; file/network loading lives in
     /// `tantra-market-loaders`).
     ///
-    /// Expected CSV columns: instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick_size,lot_size,instrument_type,segment,exchange_tradingsymbol,etc.
+    /// Expected CSV columns: instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick_size,lot_size,instrument_type,segment,exchange,etc.
     pub fn load_zerodha_csv(&mut self, csv_bytes: &[u8]) -> Result<usize, InstrumentMasterError> {
         let mut reader = csv::Reader::from_reader(csv_bytes);
 
@@ -151,14 +303,14 @@ impl InstrumentMaster {
         for result in reader.records() {
             let record = result.map_err(|e| InstrumentMasterError::CsvParse(e.to_string()))?;
 
-            let token = record.get(0).unwrap_or("").to_string();
-            let exchange_str = record.get(1).unwrap_or("NSE");
-            let symbol = record.get(2).unwrap_or("").to_string();
-            let instrument_type = record.get(9).unwrap_or("").to_string();
+            let token = record.get(0).unwrap_or("").trim().to_string();
+            let exchange_str = record.get(11).or_else(|| record.get(1)).unwrap_or("NSE");
+            let symbol = record.get(2).unwrap_or("").trim().to_string();
+            let instrument_type = record.get(9).unwrap_or("").trim().to_string();
             let tick_size_str = record.get(7).unwrap_or("0.05");
             let lot_size_str = record.get(8).unwrap_or("1");
 
-            let exchange: Exchange = exchange_str.parse().unwrap_or(Exchange::Nse);
+            let exchange: Exchange = exchange_str.trim().parse().unwrap_or(Exchange::Nse);
             let tick_size: Option<Price> = tick_size_str
                 .parse::<Decimal>()
                 .ok()
@@ -171,25 +323,22 @@ impl InstrumentMaster {
 
             let entry = InstrumentMasterEntry {
                 exchange,
-                symbol: symbol.clone(),
-                token: if token.is_empty() {
-                    None
-                } else {
-                    Some(token.clone())
-                },
+                symbol,
+                token: if token.is_empty() { None } else { Some(token) },
                 isin: None,
                 instrument_type: if instrument_type.is_empty() {
                     None
                 } else {
-                    Some(instrument_type.clone())
+                    Some(instrument_type)
                 },
                 lot_size,
                 tick_size,
                 freeze_qty: None,
             };
 
-            self.add(entry);
-            count += 1;
+            if self.try_add(entry).is_ok() {
+                count += 1;
+            }
         }
 
         Ok(count)
@@ -212,31 +361,26 @@ impl InstrumentMaster {
                 .and_then(|d| Price::try_new(d).ok());
             let lot_size: Option<u32> = record.lot_size.parse::<u32>().ok();
 
-            if record.trading_symbol.is_empty() {
+            if record.trading_symbol.trim().is_empty() {
                 continue;
             }
 
+            let token = clean_opt(Some(record.instrument_token));
+            let inst_type = clean_opt(Some(record.instrument_type));
             let entry = InstrumentMasterEntry {
                 exchange,
-                symbol: record.trading_symbol.clone(),
-                token: if record.instrument_token.is_empty() {
-                    None
-                } else {
-                    Some(record.instrument_token.clone())
-                },
+                symbol: record.trading_symbol,
+                token,
                 isin: None,
-                instrument_type: if record.instrument_type.is_empty() {
-                    None
-                } else {
-                    Some(record.instrument_type.clone())
-                },
+                instrument_type: inst_type,
                 lot_size,
                 tick_size,
                 freeze_qty: None,
             };
 
-            self.add(entry);
-            count += 1;
+            if self.try_add(entry).is_ok() {
+                count += 1;
+            }
         }
 
         Ok(count)
@@ -260,9 +404,9 @@ impl InstrumentMaster {
         for result in reader.records() {
             let record = result.map_err(|e| InstrumentMasterError::CsvParse(e.to_string()))?;
 
-            let symbol = record.get(0).unwrap_or("").to_string();
-            let series = record.get(1).unwrap_or("EQ");
-            let isin = record.get(5).unwrap_or("").to_string();
+            let symbol = record.get(0).unwrap_or("").trim().to_string();
+            let series = record.get(1).unwrap_or("EQ").trim();
+            let isin = record.get(5).unwrap_or("").trim().to_string();
             let market_lot = record.get(4).unwrap_or("1");
             let face_value = record.get(6).unwrap_or("1.0");
 
@@ -279,25 +423,22 @@ impl InstrumentMaster {
 
             let entry = InstrumentMasterEntry {
                 exchange,
-                symbol: symbol.clone(),
+                symbol,
                 token: None,
-                isin: if isin.is_empty() {
-                    None
+                isin: if isin.is_empty() { None } else { Some(isin) },
+                instrument_type: Some(if series.is_empty() {
+                    "EQ".to_string()
                 } else {
-                    Some(isin.clone())
-                },
-                instrument_type: if series == "EQ" {
-                    Some("EQ".to_string())
-                } else {
-                    Some(series.to_string())
-                },
+                    series.to_string()
+                }),
                 lot_size,
                 tick_size,
                 freeze_qty: None,
             };
 
-            self.add(entry);
-            count += 1;
+            if self.try_add(entry).is_ok() {
+                count += 1;
+            }
         }
 
         Ok(count)
@@ -310,9 +451,15 @@ impl InstrumentMaster {
         }
     }
 
-    /// Export all instruments as a serializable list.
+    /// Export all instruments deterministically ordered by `(exchange, symbol)`.
     pub fn export_master(&self) -> Vec<InstrumentMasterEntry> {
-        self.entries.values().cloned().collect()
+        let mut out: Vec<InstrumentMasterEntry> = self.entries.values().cloned().collect();
+        out.sort_by(|a, b| {
+            exchange_rank(a.exchange)
+                .cmp(&exchange_rank(b.exchange))
+                .then_with(|| a.symbol.cmp(&b.symbol))
+        });
+        out
     }
 }
 
@@ -336,7 +483,7 @@ struct UpstoxInstrument {
 /// Corporate action event types.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CorporateActionType {
-    /// Stock split (e.g., 1:10 means 1 old share → 10 new shares)
+    /// Stock split (e.g., 1:10 means 1 old share -> 10 new shares)
     Split {
         /// Old shares count
         old_shares: u32,
@@ -405,16 +552,13 @@ impl CorporateActions {
             .push(event);
     }
 
-    /// Get all events for an ISIN, sorted by effective date (newest first).
+    /// Get all events for an ISIN.
     pub fn events_for_isin(&self, isin: &str) -> Option<&[CorporateActionEvent]> {
         self.events.get(isin).map(|v| v.as_slice())
     }
 
     /// Get the adjustment factor for a given date (cumulative effect of all events
     /// up to and including the given date).
-    ///
-    /// Returns the price adjustment factor: multiply historical prices by this
-    /// factor to get adjusted prices.
     pub fn adjustment_factor(&self, isin: &str, as_of: NaiveDate) -> Decimal {
         let mut factor = Decimal::ONE;
 
@@ -426,28 +570,18 @@ impl CorporateActions {
                             old_shares,
                             new_shares,
                         } => {
-                            // Split increases share count, decreases price
-                            // Factor = old_shares / new_shares
                             factor *= Decimal::from(*old_shares) / Decimal::from(*new_shares);
                         }
                         CorporateActionType::Bonus {
                             bonus_ratio_num,
                             bonus_ratio_den,
                         } => {
-                            // Bonus issue increases share count
-                            // Factor = denominator / (numerator + denominator)
                             factor *= Decimal::from(*bonus_ratio_den)
                                 / Decimal::from(*bonus_ratio_num + *bonus_ratio_den);
                         }
-                        CorporateActionType::Dividend { .. } => {
-                            // Cash dividends don't adjust historical prices for most purposes
-                        }
-                        CorporateActionType::SymbolRename { .. } => {
-                            // Symbol changes don't affect prices
-                        }
-                        CorporateActionType::Demerger { .. } => {
-                            // Demergers typically require special handling
-                        }
+                        CorporateActionType::Dividend { .. }
+                        | CorporateActionType::SymbolRename { .. }
+                        | CorporateActionType::Demerger { .. } => {}
                     }
                 }
             }

@@ -52,6 +52,7 @@ pub mod ema;
 pub mod fibonacci_retracement;
 pub mod fisher_transform;
 pub mod force_index;
+pub mod futures_cycle;
 pub mod gamma_profile;
 pub mod historical_volatility;
 pub mod hull_ma;
@@ -84,6 +85,7 @@ pub mod rsi;
 pub mod screener;
 pub mod signals;
 pub mod sma;
+pub mod smart_oi;
 pub mod statistics;
 pub mod stoch_rsi;
 pub mod stochastic;
@@ -130,12 +132,19 @@ pub use ema::{Ema, EmaSeed};
 pub use fibonacci_retracement::{FIBONACCI_RATIOS, FibonacciRetracement, FibonacciValue};
 pub use fisher_transform::{FisherTransform, FisherValue};
 pub use force_index::ForceIndex;
+pub use futures_cycle::{
+    BuildupQuadrant, FuturesCycleRegime, FuturesCycleReport, FuturesCycleScanner,
+    FuturesSessionInput,
+};
 pub use gamma_profile::{GammaInput, GammaProfile, GammaProfileValue, StrikeGammaInput};
 pub use historical_volatility::HistoricalVolatility;
 pub use hull_ma::HullMa;
 pub use hurst_exponent::HurstExponent;
 pub use ichimoku::{Ichimoku, IchimokuCloud, IchimokuValue};
-pub use indicator::{Indicator, ParamError};
+pub use indicator::{
+    DynIndicator, Indicator, IndicatorInput, IndicatorOutput, IndicatorSpec, ParamError,
+    build_indicator,
+};
 pub use kama::Kama;
 pub use kdj::{Kdj, KdjMa, KdjValue};
 pub use keltner_channels::{KeltnerChannels, KeltnerValue};
@@ -159,6 +168,10 @@ pub use rma::Rma;
 pub use roc::Roc;
 pub use rsi::Rsi;
 pub use sma::Sma;
+pub use smart_oi::{
+    SmartOiBreakout, SmartOiConfig, SmartOiReport, SmartOiSide, SmartOiZone, SmartOiZoneDetector,
+    UnwindBreakoutDirection,
+};
 pub use statistics::{Beta, Covariance, StandardDeviation, ZScore};
 pub use stoch_rsi::{StochRsi, StochRsiValue};
 pub use stochastic::{Stochastic, StochasticValue};

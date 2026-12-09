@@ -240,6 +240,20 @@ fn implied_volatility_round_trips_the_market_price() {
 }
 
 #[test]
+fn implied_volatility_deep_otm_tiny_premium_converges_cleanly() {
+    // Plan 0006 R2: relative tolerance prevents premature false convergence on tiny premiums.
+    let model = BlackScholesModel;
+    let ps = params("50", "120", "0.25", "0.05", "0", "0.35", OptionType::Call);
+    let price = model.price(&ps).unwrap();
+    assert!(price > Decimal::ZERO && price < d("0.05"), "got {price}");
+    let iv = model.implied_volatility(&ps, price).unwrap();
+    assert!(
+        (iv - d("0.35")).abs() < d("0.0001"),
+        "deep OTM IV drift: got {iv}"
+    );
+}
+
+#[test]
 fn implied_volatility_put_side_round_trips() {
     let model = BlackScholesModel;
     let ps = params("110", "100", "0.5", "0.06", "0.02", "0.3", OptionType::Put);

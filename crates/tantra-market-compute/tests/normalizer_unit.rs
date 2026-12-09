@@ -2,14 +2,15 @@
 //!
 //! The upstream source crate had no test suite; these tests lock in the
 //! byte-slice loader contract introduced by the WASM-purification refactor
-//! (no filesystem access inside this crate).
+//! (no filesystem access inside this crate) and gap 0015 invariants.
 
 use chrono::NaiveDate;
+use proptest::prelude::*;
 use rust_decimal::Decimal;
 use tantra_core::{Exchange, Price};
 use tantra_market_compute::finance::normalizer::{
     CorporateActionEvent, CorporateActionType, CorporateActions, InstrumentMaster,
-    InstrumentMasterEntry,
+    InstrumentMasterEntry, InstrumentMasterError,
 };
 
 const ZERODHA_CSV: &str = concat!(
@@ -73,6 +74,88 @@ fn zerodha_csv_payload_populates_token_symbol_and_lot_lookup() {
 }
 
 #[test]
+fn cross_listed_exchange_symbols_do_not_collide() {
+    let mut master = InstrumentMaster::new();
+    master.add(InstrumentMasterEntry {
+        exchange: Exchange::Nse,
+        symbol: "RELIANCE".into(),
+        token: Some("738561".into()),
+        isin: Some("INE002A01018".into()),
+        instrument_type: Some("EQ".into()),
+        lot_size: Some(1),
+        tick_size: Some(Price::try_new(d("0.05")).unwrap()),
+        freeze_qty: None,
+    });
+    master.add(InstrumentMasterEntry {
+        exchange: Exchange::Bse,
+        symbol: "RELIANCE".into(),
+        token: Some("500325".into()),
+        isin: Some("INE002A01018".into()),
+        instrument_type: Some("EQ".into()),
+        lot_size: Some(1),
+        tick_size: Some(Price::try_new(d("0.05")).unwrap()),
+        freeze_qty: None,
+    });
+
+    assert_eq!(master.len(), 2);
+    // Ambiguous bare symbol lookup returns None; exchange-qualified succeeds.
+    assert_eq!(master.by_symbol("RELIANCE"), None);
+    let nse = master
+        .try_by_exchange_symbol(Exchange::Nse, "reliance")
+        .unwrap();
+    let bse = master
+        .try_by_exchange_symbol(Exchange::Bse, "RELIANCE")
+        .unwrap();
+    assert_ne!(nse, bse);
+    assert_eq!(nse.exchange(), Exchange::Nse);
+    assert_eq!(bse.exchange(), Exchange::Bse);
+
+    // ISIN returns both deterministically with NSE first.
+    let all = master.all_by_isin("INE002A01018");
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].exchange(), Exchange::Nse);
+    assert_eq!(all[1].exchange(), Exchange::Bse);
+    assert_eq!(master.by_isin("INE002A01018"), Some(&all[0]));
+}
+
+#[test]
+fn empty_and_whitespace_token_or_isin_strip_to_none_and_error_when_required() {
+    let mut master = InstrumentMaster::new();
+    master.add(InstrumentMasterEntry {
+        exchange: Exchange::Nse,
+        symbol: "SBIN".into(),
+        token: Some("   ".into()),
+        isin: Some("".into()),
+        instrument_type: None,
+        lot_size: None,
+        tick_size: None,
+        freeze_qty: None,
+    });
+
+    let id = master
+        .try_by_exchange_symbol(Exchange::Nse, "SBIN")
+        .unwrap()
+        .clone();
+    let entry = master.entry(&id).unwrap();
+    assert_eq!(entry.token, None);
+    assert_eq!(entry.isin, None);
+    assert_eq!(master.by_token(""), None);
+    assert_eq!(master.by_token("  "), None);
+    assert!(matches!(
+        master.try_by_token(""),
+        Err(InstrumentMasterError::MissingToken(_))
+    ));
+    assert!(matches!(
+        master.try_by_token("999999"),
+        Err(InstrumentMasterError::NotFound(_))
+    ));
+    assert!(matches!(
+        master.require_token(Exchange::Nse, "SBIN"),
+        Err(InstrumentMasterError::MissingToken(_))
+    ));
+}
+
+#[test]
 fn upstox_json_payload_populates_lot_size_and_symbol() {
     let mut master = InstrumentMaster::new();
     let count = master.load_upstox_json(UPSTOX_JSON.as_bytes()).unwrap();
@@ -113,7 +196,7 @@ fn master_export_import_round_trips_every_entry() {
     restored.import_master(&exported);
     assert_eq!(restored.len(), 2);
     assert_eq!(restored.by_token("11536").map(|i| i.symbol()), Some("TCS"));
-    assert_eq!(restored.export_master().len(), master.export_master().len());
+    assert_eq!(restored.export_master(), master.export_master());
 }
 
 #[test]
@@ -182,4 +265,66 @@ fn corporate_actions_adjust_price_scales_the_historical_price() {
         NaiveDate::from_ymd_opt(2026, 2, 1).unwrap(),
     );
     assert_eq!(adjusted.value(), Decimal::from(100));
+}
+
+proptest! {
+    #[test]
+    fn proptest_insertion_order_independence(perm in Just(vec![0usize, 1, 2, 3]).prop_shuffle()) {
+        let base_entries = vec![
+            InstrumentMasterEntry {
+                exchange: Exchange::Bse,
+                symbol: "INFY".into(),
+                token: Some("500209".into()),
+                isin: Some("INE009A01021".into()),
+                instrument_type: Some("EQ".into()),
+                lot_size: Some(1),
+                tick_size: Some(Price::try_new(d("0.05")).unwrap()),
+                freeze_qty: None,
+            },
+            InstrumentMasterEntry {
+                exchange: Exchange::Nse,
+                symbol: "INFY".into(),
+                token: Some("408065".into()),
+                isin: Some("INE009A01021".into()),
+                instrument_type: Some("EQ".into()),
+                lot_size: Some(1),
+                tick_size: Some(Price::try_new(d("0.05")).unwrap()),
+                freeze_qty: None,
+            },
+            InstrumentMasterEntry {
+                exchange: Exchange::Nse,
+                symbol: "TCS".into(),
+                token: Some("2953217".into()),
+                isin: Some("INE467B01029".into()),
+                instrument_type: Some("EQ".into()),
+                lot_size: Some(1),
+                tick_size: Some(Price::try_new(d("0.05")).unwrap()),
+                freeze_qty: None,
+            },
+            InstrumentMasterEntry {
+                exchange: Exchange::Mcx,
+                symbol: "CRUDEOIL26JUNFUT".into(),
+                token: Some("430001".into()),
+                isin: None,
+                instrument_type: Some("FUTCOM".into()),
+                lot_size: Some(100),
+                tick_size: Some(Price::try_new(d("1")).unwrap()),
+                freeze_qty: None,
+            },
+        ];
+
+        let mut canonical = InstrumentMaster::new();
+        for e in &base_entries {
+            canonical.add(e.clone());
+        }
+
+        let mut shuffled = InstrumentMaster::new();
+        for idx in perm {
+            shuffled.add(base_entries[idx].clone());
+        }
+
+        prop_assert_eq!(shuffled.export_master(), canonical.export_master());
+        prop_assert_eq!(shuffled.by_isin("INE009A01021"), canonical.by_isin("INE009A01021"));
+        prop_assert_eq!(shuffled.all_by_isin("INE009A01021"), canonical.all_by_isin("INE009A01021"));
+    }
 }

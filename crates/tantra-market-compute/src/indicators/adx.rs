@@ -18,7 +18,7 @@
 use rust_decimal::Decimal;
 use tantra_core::Bar;
 
-use crate::indicators::indicator::Indicator;
+use crate::indicators::indicator::{Indicator, ParamError};
 
 /// ADX (Average Directional Index) with +DI and -DI, computed in `Decimal`.
 ///
@@ -44,14 +44,12 @@ pub struct Adx {
 }
 
 impl Adx {
-    /// Creates a new ADX with the given period (typically 14).
-    ///
-    /// # Panics
-    ///
-    /// Panics if `period` is zero.
-    pub fn new(period: usize) -> Self {
-        assert!(period > 0, "ADX period must be positive");
-        Self {
+    /// Fallible constructor returning [`ParamError`] if `period == 0`.
+    pub fn try_new(period: usize) -> Result<Self, ParamError> {
+        if period == 0 {
+            return Err(ParamError("ADX period must be positive"));
+        }
+        Ok(Self {
             period,
             prev_high: None,
             prev_low: None,
@@ -66,7 +64,16 @@ impl Adx {
             last_minus_di: None,
             last_dx: None,
             last_adx: None,
-        }
+        })
+    }
+
+    /// Creates a new ADX with the given period (typically 14).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `period` is zero.
+    pub fn new(period: usize) -> Self {
+        Self::try_new(period).expect("ADX period must be positive")
     }
 
     /// Returns the configured period.

@@ -15,7 +15,7 @@ use chrono::NaiveDate;
 use crate::finance::costs::DatedCostScheduleSource;
 
 pub use cash_equity::NseCashEquitySchedule;
-pub use fee_schedule::{BrokerageRule, IndiaFeeSchedule};
+pub use fee_schedule::{BrokerageRule, CommodityClass, IndiaFeeSchedule};
 pub use model::{CostBreakdown, CostModel, Segment};
 pub use source::CostModelSource;
 pub use stt::SttRates;
